@@ -1,0 +1,84 @@
+start byte| seq byte|data |end Byte|crc16
+implement a seq counter and do crc16 just before sending
+if packet loss, just log it from teensy size to master pc and keep track of a var
+fsm states
+    pc connected
+    slave connected 3
+    slave armed 6
+    slave calibrated
+    trajectoryOk
+    pps : 0, 1, 2, 3
+    estop/error 
+    gains:
+
+motorState:
+    time, y, dy, q, temp
+    
+modes
+    commands
+        enable
+        disable
+        calibrate 
+        park
+        stage
+        play
+        pause
+        stop
+        estop
+        reset
+        jog_up
+        jog_down
+        geStatusMaster (returns flags and states)
+        geStatusSlaves ( returns gains and states)
+
+        setJogStepSize
+            float32_t
+
+        store(52 bytes)
+            uint32_t row, 
+            float32_t[6] theta1, theta2, theta3, theta4, theta5, theta6
+            float32_t[6] omega1, omega2, omega3, omega4, omega5, omega6
+
+        validate(8 bytes)
+            uint32_t length (4bytes)
+            uint32_t CRC32 (4bytes)
+
+
+        move(12 bytes)
+            float32_t theta
+
+
+
+        axisGains // only works when not armed
+            uint32_t axisId
+            float32_t kv
+            float32_t kp
+            float32_t kd
+            float32_t fc
+
+    log
+        aciibytes
+
+responses:
+    axisState(0x50)-> move
+    uint8_t axis id // 1byte
+    uint8_t armed // 1byte
+    uint8_t mode // 1byte / 0 low gain, 1 high gain, 255 error
+    uint8_t cState // 1byte calibration stage 
+    uint32_t seq // 4 bytes
+    uint32_t dt // 4 bytes
+    float32_t u // 4 bytes
+    float32_t du // 4 bytes
+    uint8_t[8] canRx // 8 bytes  (theta, omega, tau, temp packed in a custom way) 
+
+
+
+dont forget to imeplment crashreport upon asking over rawhid
+so some sorta ascii logging feature just send 64 byte chunks in PC stich consecutive logs together in one blob
+or it doesnt matter if master decodes based on start and end markers, len is needed in that case or come up with a scheme for logs separate so 
+
+no get set different functions do different things
+start(uint8_t) |counter(uint16_t) |  |crc16(uint16_t) |end(uint8_t)  
+
+
+implment a error and clearing mechanism

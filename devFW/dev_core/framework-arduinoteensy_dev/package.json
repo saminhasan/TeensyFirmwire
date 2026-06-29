@@ -1,0 +1,12 @@
+{
+  "name": "framework-arduinoteensy_dev",
+  "version": "1.159.1",
+  "description": "Arduino Wiring-based Framework for Teensy boards",
+  "keywords": [
+    "framework",
+    "arduino",
+    "teensy"
+  ]
+
+  
+}
