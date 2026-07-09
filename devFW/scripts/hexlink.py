@@ -9,16 +9,14 @@ from fastcrc.crc16 import xmodem as _crc16_xmodem
 PACKET_LEN = 64
 
 START_BYTE = 0xA5
-END_BYTE = 0x5A
 
 START_IDX = 0
 SEQ_IDX = 1
 MSGID_IDX = 2
 PAYLOAD_IDX = 3
-END_IDX = 61
 CRC_IDX = 62
 
-PAYLOAD_LEN = END_IDX - PAYLOAD_IDX  # 58 bytes
+PAYLOAD_LEN = CRC_IDX - PAYLOAD_IDX  # 59 bytes
 CRC_RESIDUE = 0x0000
 
 
@@ -49,16 +47,27 @@ class MsgId(IntEnum):
     GET_STATUS_MASTER = 0x0D
     GET_STATUS_SLAVES = 0x0E
 
+    GET_JOG_STEP_SIZE = 0x10
+    GET_THETA = 0x11
+    GET_KP = 0x12
+    GET_KD = 0x13
+    GET_KV = 0x14
+    GET_FC = 0x15
+
     SET_JOG_STEP_SIZE = 0x20
     STORE = 0x21
     VALIDATE = 0x22
 
-    MOVE = 0x23
+    SET_THETA = 0x23
     MOVE6 = 0x24
     MOVEFF = 0x25
 
     AXIS_GAINS = 0x26
     SET_TRAJ_CURSOR = 0x27
+    SET_KP = 0x28
+    SET_KD = 0x29
+    SET_KV = 0x2A
+    SET_FC = 0x2B
     LOG = 0x80
 
 
@@ -79,7 +88,6 @@ def packet(seq: int, msgid: MsgId | int, payload: bytes = b"") -> bytes:
     p[SEQ_IDX] = seq
     p[MSGID_IDX] = int(msgid)
     p[PAYLOAD_IDX:PAYLOAD_IDX + len(payload)] = payload
-    p[END_IDX] = END_BYTE
 
     c = crc16(p[:CRC_IDX])
     p[CRC_IDX] = c >> 8
@@ -89,9 +97,8 @@ def packet(seq: int, msgid: MsgId | int, payload: bytes = b"") -> bytes:
 
 def valid_packet(p: bytes | bytearray | memoryview) -> bool:
     return (
-        len(p) >= 6
+        len(p) == PACKET_LEN
         and p[START_IDX] == START_BYTE
-        and p[-3] == END_BYTE
         and crc16(p) == CRC_RESIDUE
     )
 
@@ -143,6 +150,12 @@ def jog_up(seq: int) -> bytes: return packet(seq, MsgId.JOG_UP)
 def jog_down(seq: int) -> bytes: return packet(seq, MsgId.JOG_DOWN)
 def get_status_master(seq: int) -> bytes: return packet(seq, MsgId.GET_STATUS_MASTER)
 def get_status_slaves(seq: int) -> bytes: return packet(seq, MsgId.GET_STATUS_SLAVES)
+def get_jog_step_size(seq: int) -> bytes: return packet(seq, MsgId.GET_JOG_STEP_SIZE)
+def get_theta(seq: int) -> bytes: return packet(seq, MsgId.GET_THETA)
+def get_kp(seq: int) -> bytes: return packet(seq, MsgId.GET_KP)
+def get_kd(seq: int) -> bytes: return packet(seq, MsgId.GET_KD)
+def get_kv(seq: int) -> bytes: return packet(seq, MsgId.GET_KV)
+def get_fc(seq: int) -> bytes: return packet(seq, MsgId.GET_FC)
 
 
 # typed payload packets
@@ -150,23 +163,32 @@ def get_status_slaves(seq: int) -> bytes: return packet(seq, MsgId.GET_STATUS_SL
 def set_jog_step_size(seq: int, step: float) -> bytes:
     return packet(seq, MsgId.SET_JOG_STEP_SIZE, f32(step))
 
+def set_theta(seq: int, theta: float) -> bytes:
+    return packet(seq, MsgId.SET_THETA, f32(theta))
+
+def set_kp(seq: int, kp: float) -> bytes:
+    return packet(seq, MsgId.SET_KP, f32(kp))
+
+def set_kd(seq: int, kd: float) -> bytes:
+    return packet(seq, MsgId.SET_KD, f32(kd))
+
+def set_kv(seq: int, kv: float) -> bytes:
+    return packet(seq, MsgId.SET_KV, f32(kv))
+
+def set_fc(seq: int, fc: float) -> bytes:
+    return packet(seq, MsgId.SET_FC, f32(fc))
+
 def store(seq: int, row: int, theta: Float6, omega: Float6) -> bytes:
     return packet(seq, MsgId.STORE, u32(row) + f6(theta) + f6(omega))
 
 def validate(seq: int, length: int, crc32_value: int) -> bytes:
     return packet(seq, MsgId.VALIDATE, u32(length) + u32(crc32_value))
 
-def move(seq: int, theta: float) -> bytes:
-    return packet(seq, MsgId.MOVE, f32(theta))
-
 def move6(seq: int, theta: Float6) -> bytes:
     return packet(seq, MsgId.MOVE6, f6(theta))
 
 def moveff(seq: int, theta: Float6, omega: Float6) -> bytes:
     return packet(seq, MsgId.MOVEFF, f6(theta) + f6(omega))
-
-def axis_gains(seq: int, axis_id: int, kv: float, kp: float, kd: float, fc: float) -> bytes:
-    return packet(seq, MsgId.AXIS_GAINS, u32(axis_id) + pack("<4f", kv, kp, kd, fc))
 
 def traj_index(seq: int, index: float) -> bytes:
     return packet(seq, MsgId.SET_TRAJ_CURSOR, f32(index))
@@ -184,10 +206,9 @@ if __name__ == "__main__":
         assert p[START_IDX] == START_BYTE
         assert p[SEQ_IDX] == seq
         assert p[MSGID_IDX] == msgid
-        assert p[END_IDX] == END_BYTE
 
         assert p[PAYLOAD_IDX:PAYLOAD_IDX + len(payload)] == payload
-        assert p[PAYLOAD_IDX + len(payload):END_IDX] == bytes(END_IDX - PAYLOAD_IDX - len(payload))
+        assert p[PAYLOAD_IDX + len(payload):CRC_IDX] == bytes(CRC_IDX - PAYLOAD_IDX - len(payload))
 
         assert valid_packet(p)
         assert crc16(p) == CRC_RESIDUE
@@ -209,6 +230,12 @@ if __name__ == "__main__":
         (jog_down, MsgId.JOG_DOWN),
         (get_status_master, MsgId.GET_STATUS_MASTER),
         (get_status_slaves, MsgId.GET_STATUS_SLAVES),
+        (get_jog_step_size, MsgId.GET_JOG_STEP_SIZE),
+        (get_theta, MsgId.GET_THETA),
+        (get_kp, MsgId.GET_KP),
+        (get_kd, MsgId.GET_KD),
+        (get_kv, MsgId.GET_KV),
+        (get_fc, MsgId.GET_FC),
     ]
 
     for seq, (fn, msgid) in enumerate(simple):
@@ -220,13 +247,25 @@ if __name__ == "__main__":
     check(p, 20, MsgId.SET_JOG_STEP_SIZE, f32(0.125))
     assert isclose(unpack("<f", p[PAYLOAD_IDX:PAYLOAD_IDX + 4])[0], 0.125)
 
-    p = move(21, 12.5)
-    check(p, 21, MsgId.MOVE, f32(12.5))
+    p = set_theta(21, 12.5)
+    check(p, 21, MsgId.SET_THETA, f32(12.5))
     assert isclose(unpack("<f", p[PAYLOAD_IDX:PAYLOAD_IDX + 4])[0], 12.5)
 
-    p = traj_index(22, 42.25)
-    check(p, 22, MsgId.SET_TRAJ_CURSOR, f32(42.25))
+    p = traj_index(23, 42.25)
+    check(p, 23, MsgId.SET_TRAJ_CURSOR, f32(42.25))
     assert isclose(unpack("<f", p[PAYLOAD_IDX:PAYLOAD_IDX + 4])[0], 42.25)
+
+    scalar_sets = [
+        (set_kp, MsgId.SET_KP, 2.2),
+        (set_kd, MsgId.SET_KD, 3.3),
+        (set_kv, MsgId.SET_KV, 1.1),
+        (set_fc, MsgId.SET_FC, 50.0),
+    ]
+
+    for i, (fn, msgid, value) in enumerate(scalar_sets, start=24):
+        p = fn(i, value)
+        check(p, i, msgid, f32(value))
+        assert isclose(unpack("<f", p[PAYLOAD_IDX:PAYLOAD_IDX + 4])[0], value, rel_tol=1e-6)
 
     # ----- 6-float payloads -----
 
@@ -270,18 +309,6 @@ if __name__ == "__main__":
     assert length == 1000
     assert crc32_value == 0x12345678
 
-    # ----- axis gains -----
-
-    p = axis_gains(60, axis_id=3, kv=1.1, kp=2.2, kd=3.3, fc=4.4)
-    payload = u32(3) + pack("<4f", 1.1, 2.2, 3.3, 4.4)
-    check(p, 60, MsgId.AXIS_GAINS, payload)
-
-    axis_id = unpack("<I", p[PAYLOAD_IDX:PAYLOAD_IDX + 4])[0]
-    gains = unpack("<4f", p[PAYLOAD_IDX + 4:PAYLOAD_IDX + 20])
-
-    assert axis_id == 3
-    for a, b in zip(gains, [1.1, 2.2, 3.3, 4.4]):
-        assert isclose(a, b, rel_tol=1e-6)
 
 
     # ----- accepted Python shapes -----

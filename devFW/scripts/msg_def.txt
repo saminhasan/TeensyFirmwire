@@ -1,3 +1,4 @@
+DO NOT READ
 start byte| seq byte|data |end Byte|crc16
 implement a seq counter and do crc16 just before sending
 if packet loss, just log it from teensy size to master pc and keep track of a var

@@ -3,16 +3,30 @@ import numpy as np
 import customtkinter as ctk
 from tkinter import filedialog
 
-WIDTH, HEIGHT = 1024, 640
+WIDTH, HEIGHT = 1080, 700
 NCOLS = 8
 
 INPUTS = {
     "JOG_STEP_SIZE": {"lo": 0.0, "hi": 60.0,   "default": 0.0,  "unit": "deg"},
-    "P":             {"lo": 0.0, "hi": 1000.0, "default": 10.0, "unit": "1/s"},
-    "D":             {"lo": 0.0, "hi": 100.0,  "default": 1.0,  "unit": ""},
-    "K":             {"lo": 0.0, "hi": 1000.0, "default": 0.0,  "unit": ""},
+    "THETA":         {"lo": -60.0, "hi": 60.0, "default": 0.0,  "unit": "deg"},
+    "Kp":            {"lo": 0.0, "hi": 1000.0, "default": 10.0, "unit": "1/s"},
+    "Kd":            {"lo": 0.0, "hi": 100.0,  "default": 1.0,  "unit": ""},
+    "Kv":            {"lo": 0.0, "hi": 1000.0, "default": 0.0,  "unit": ""},
     "Fc":            {"lo": 0.0, "hi": 2000.0, "default": 50.0, "unit": "Hz"},
 }
+
+INPUT_COLUMNS = (
+    ("JOG_STEP_SIZE", "JOG STEP", "jog_step"),
+    ("THETA", "THETA", "theta"),
+    ("Kp", "Kp", "Kp"),
+    ("Kd", "Kd", "Kd"),
+    ("Kv", "Kv", "Kv"),
+    ("Fc", "Fc", "Fc"),
+)
+INPUT_LABELS = {name: label for name, label, _ in INPUT_COLUMNS}
+INPUT_NAMES_BY_LABEL = {label: name for name, label, _ in INPUT_COLUMNS}
+INPUT_TARGETS = {name: target for name, _, target in INPUT_COLUMNS}
+INPUT_MENU_VALUES = [label for _, label, _ in INPUT_COLUMNS]
 
 UPLOAD_DIR = None
 
@@ -41,10 +55,10 @@ class App(ctk.CTk):
 
         self.running = True
         self.input_values = {k: float(v["default"]) for k, v in INPUTS.items()}
+        self.selected_input = INPUT_COLUMNS[0][0]
 
         self.font = ctk.CTkFont(family="Consolas", size=16, weight="bold")
         self.label_font = ctk.CTkFont(family="Consolas", size=15, weight="bold")
-        self.unit_font = ctk.CTkFont(family="Consolas", size=14)
 
         self.create_widgets()
 
@@ -58,12 +72,17 @@ class App(ctk.CTk):
         return widget
 
     def button(self, parent, text, command, **kw):
+        opts = {
+            "font": self.font,
+            "corner_radius": 6,
+        }
+        opts.update(kw)
+
         return ctk.CTkButton(
             parent,
             text=text,
             command=lambda: self._button_command(command),
-            font=self.font,
-            **kw,
+            **opts,
         )
 
     def _button_command(self, command) -> None:
@@ -76,6 +95,7 @@ class App(ctk.CTk):
             placeholder_text=placeholder_text,
             font=self.font,
             justify="center",
+            corner_radius=6,
             **kw,
         )
         e.bind("<Escape>", self.unfocus)
@@ -84,21 +104,35 @@ class App(ctk.CTk):
     def label(self, parent, text, font=None, **kw):
         return ctk.CTkLabel(parent, text=text, font=font or self.label_font, **kw)
 
+    def section(self, parent, row: int, column: int, columnspan: int = 1):
+        frame = self.add(
+            ctk.CTkFrame(parent, corner_radius=8),
+            row=row,
+            column=column,
+            columnspan=columnspan,
+            padx=6,
+            pady=6,
+            sticky="nsew",
+        )
+        frame.grid_columnconfigure(0, weight=1)
+        return frame
+
     def unfocus(self, _event=None):
         self.focus_set()
         return "break"
 
-    def emit(self, event: dict) -> None:
-        if self.pipe is not None:
-            self.pipe.send(event)
-        else:
-            key, value = next(iter(event.items()))
-            print(f" {key} : {value}")
+    def emit(self, event: str, value=None) -> None:
+        msg = {"event": event, "value": value}
 
-    def do(self, event: dict) -> None:
-        if "STOP" in event:
+        if self.pipe is not None:
+            self.pipe.send(msg)
+        else:
+            print(msg)
+
+    def do(self, command: str) -> None:
+        if command == "stop":
             self.player.set(None)
-        self.emit(event)
+        self.emit("cmd", command)
 
     def _pipe_listener(self) -> None:
         assert self.pipe is not None
@@ -120,21 +154,30 @@ class App(ctk.CTk):
                 print("Received from server:", msg)
 
     def restore_entry(self, name: str) -> None:
-        entry = self.input_widgets[name]
+        entry = self.input_entry if hasattr(self, "input_entry") else self.input_widgets[name]
         entry.delete(0, "end")
         entry.configure(placeholder_text=f"{self.input_values[name]:g}")
 
     def set_entry_value(self, name: str, value: float) -> None:
         self.input_values[name] = value
-        entry = self.input_widgets[name]
-        entry.delete(0, "end")
-        entry.configure(placeholder_text=f"{value:g}")
+
+        if hasattr(self, "input_entry"):
+            if name == self.selected_input:
+                self.input_entry.delete(0, "end")
+                self.input_entry.configure(placeholder_text=f"{value:g}")
+        else:
+            entry = self.input_widgets[name]
+            entry.delete(0, "end")
+            entry.configure(placeholder_text=f"{value:g}")
 
     def commit_values(self, *names: str) -> dict[str, float] | None:
+        if len(names) > 1 and hasattr(self, "input_entry"):
+            return {name: self.input_values[name] for name in names}
+
         values = {}
 
         for name in names:
-            entry = self.input_widgets[name]
+            entry = self.input_entry if hasattr(self, "input_entry") else self.input_widgets[name]
             raw = entry.get().strip() or self.input_values[name]
 
             v = parse_float(name, raw)
@@ -153,67 +196,49 @@ class App(ctk.CTk):
         self.focus_set()
         return values
 
-    def set_jog_step_size(self, _event=None):
-        values = self.commit_values("JOG_STEP_SIZE")
+    def get_input(self, name: str) -> None:
+        self.emit("get", INPUT_TARGETS[name])
 
-        if values is not None:
-            self.emit({"SET_JOG_STEP_SIZE": values["JOG_STEP_SIZE"]})
+    def set_input(self, name: str) -> None:
+        values = self.commit_values(name)
 
+        if values is None:
+            return
+
+        self.emit("set", {"name": INPUT_TARGETS[name], "value": values[name]})
+
+    def select_input(self, label: str) -> None:
+        self.selected_input = INPUT_NAMES_BY_LABEL[label]
+        self.restore_entry(self.selected_input)
+        self.update_selected_input_state()
+
+    def get_selected_input(self) -> None:
+        self.get_input(self.selected_input)
+
+    def set_selected_input(self, _event=None):
+        self.set_input(self.selected_input)
         return "break"
 
+    def update_selected_input_state(self) -> None:
+        limits = INPUTS[self.selected_input]
+        unit = limits["unit"]
+        info = f"{limits['lo']:g} .. {limits['hi']:g}"
 
+        if unit:
+            info = f"{info} {unit}"
 
-    def set_gains(self):
-        values = self.commit_values("P", "D", "K", "Fc")
-
-        if values is not None:
-            self.emit({"SET_GAINS": values})
-
-    def set_gains_from_enter(self, _event=None):
-        self.set_gains()
-        return "break"
+        self.input_info.configure(text=info)
+        self.get_input_button.configure(state="normal")
 
     def update_port_list(self, ports: list[str]) -> None:
-        ports = ports or [""]
-        self.port_list.configure(values=ports)
-        self.port_list.set(ports[0])
-
-    def make_gain(self, row, col, key, text):
-        self.add(
-            self.label(self.gain_frame, f"{text} :", anchor="e", font=self.label_font),
-            row=row,
-            column=col,
-            padx=(6, 4),
-            pady=4,
-            sticky="e",
-        )
-
-        entry = self.add(
-            self.entry(self.gain_frame, f"{INPUTS[key]['default']:g}"),
-            row=row,
-            column=col + 1,
-            padx=4,
-            pady=4,
-            sticky="nsew",
-        )
-
-        self.add(
-            self.label(
-                self.gain_frame,
-                INPUTS[key]["unit"],
-                font=self.unit_font,
-                text_color="#b0b0b0",
-                anchor="w",
-            ),
-            row=row,
-            column=col + 2,
-            padx=(4, 6),
-            pady=4,
-            sticky="w",
-        )
-
-        entry.bind("<Return>", self.set_gains_from_enter)
-        return entry
+        if ports:
+            self.port_list.configure(values=ports, state="normal")
+            self.port_list.set(ports[0])
+            self.connect_button.configure(state="normal")
+        else:
+            self.port_list.configure(values=[""], state="disabled")
+            self.port_list.set("")
+            self.connect_button.configure(state="disabled")
 
     def upload_file(self):
         path = filedialog.askopenfilename(
@@ -221,15 +246,17 @@ class App(ctk.CTk):
             title="Select upload file",
             initialdir=UPLOAD_DIR,
             filetypes=[
-                ("CSV / Text", "*.csv *.txt"),
-                ("CSV", "*.csv"),
-                ("Text", "*.txt"),
+                ("Trajectory Files", "*.csv *.txt *.tsv *.npy *.npz *.xlsx *.xls *.xlsm *.mat"),
+                ("Text Tables", "*.csv *.txt *.tsv"),
+                ("NumPy", "*.npy *.npz"),
+                ("Excel", "*.xlsx *.xls *.xlsm"),
+                ("MATLAB", "*.mat"),
                 ("All Files", "*.*"),
             ],
         )
 
         if path:
-            self.emit({"UPLOAD": path})
+            self.emit("upload", path)
 
     def create_widgets(self):
         self.title("Hexapod Controller")
@@ -250,196 +277,276 @@ class App(ctk.CTk):
         for c in range(NCOLS):
             self.main.grid_columnconfigure(c, weight=1, uniform="main_cols")
 
-        for r, wt in enumerate([1, 1, 1, 1, 2, 3, 1, 1, 1]):
+        for r, wt in enumerate([0, 2, 3, 0, 1]):
             self.main.grid_rowconfigure(r, weight=wt)
 
+        self.create_connection_row()
+        self.create_command_section()
+        self.create_motion_section()
+        self.create_input_section()
+
+    def create_connection_row(self) -> None:
         self.port_list = self.add(
             ctk.CTkOptionMenu(
                 self.main,
                 values=[""],
-                command=lambda p: self.emit({"PORT": p}),
+                command=lambda p: self.emit("set", {"name": "port", "value": p}),
                 font=self.font,
                 dropdown_font=self.font,
+                state="disabled",
             ),
             row=0,
             column=0,
             columnspan=4,
             padx=6,
-            pady=(20, 6),
+            pady=(16, 6),
             sticky="ew",
         )
 
-        specs = [
-            ("CONNECT",    0, 4, 2, lambda: self.do({"CONNECT": self._selected_port()})),
-            ("DISCONNECT", 0, 6, 2, lambda: self.do({"DISCONNECT": self._selected_port()})),
-            ("ENABLE",     1, 0, 4, lambda: self.do({"ENABLE": None})),
-            ("DISABLE",    1, 4, 4, lambda: self.do({"DISABLE": None})),
-            ("CALIBRATE",  2, 0, 4, lambda: self.emit({"CALIBRATE": None})),
-            ("UPLOAD",     2, 4, 4, self.upload_file),
-            ("PARK",       3, 0, 4, lambda: self.emit({"PARK": None})),
-            ("STAGE",      3, 4, 4, lambda: self.emit({"STAGE": None})),
-            ("JOG DN",     7, 4, 2, lambda: self.do({"JOG_DN": None})),
-            ("JOG UP",     7, 6, 2, lambda: self.do({"JOG_UP": None})),
+        self.connect_button = self.add(
+            self.button(
+                self.main,
+                "CONNECT",
+                lambda: self.do("connect"),
+                state="disabled",
+            ),
+            row=0,
+            column=4,
+            columnspan=2,
+            padx=6,
+            pady=(16, 6),
+            sticky="nsew",
+        )
+
+        self.add(
+            self.button(
+                self.main,
+                "DISCONNECT",
+                lambda: self.do("disconnect"),
+            ),
+            row=0,
+            column=6,
+            columnspan=2,
+            padx=6,
+            pady=(16, 6),
+            sticky="nsew",
+        )
+
+    def create_command_section(self) -> None:
+        cmd = self.section(self.main, 1, 0, NCOLS)
+
+        for c in range(4):
+            cmd.grid_columnconfigure(c, weight=1, uniform="command_groups")
+        cmd.grid_rowconfigure(1, weight=1)
+
+        groups = [
+            (
+                "Power",
+                [
+                    ("ENABLE", lambda: self.do("enable")),
+                    ("DISABLE", lambda: self.do("disable")),
+                ],
+            ),
+            (
+                "Setup",
+                [
+                    ("CALIBRATE", lambda: self.do("calibrate")),
+                    ("PARK", lambda: self.do("park")),
+                ],
+            ),
+            (
+                "Trajectory",
+                [
+                    ("UPLOAD", self.upload_file),
+                    ("STAGE", lambda: self.do("stage")),
+                ],
+            ),
+            (
+                "Manual Jog",
+                [
+                    ("JOG DN", lambda: self.do("jog_down")),
+                    ("JOG UP", lambda: self.do("jog_up")),
+                ],
+            ),
         ]
 
-        for text, row, col, span, cmd in specs:
+        for col, (title, buttons) in enumerate(groups):
+            self.make_command_group(cmd, col, title, buttons)
+
+    def make_command_group(self, parent, col: int, title: str, buttons) -> None:
+        group = self.add(
+            ctk.CTkFrame(parent, fg_color="transparent"),
+            row=1,
+            column=col,
+            padx=6,
+            pady=(2, 12),
+            sticky="nsew",
+        )
+        group.grid_columnconfigure(0, weight=1)
+
+        self.add(
+            self.label(group, title, font=self.label_font, anchor="center", text_color="#b0b0b0"),
+            row=0,
+            column=0,
+            padx=4,
+            pady=(0, 4),
+            sticky="ew",
+        )
+
+        for row, (text, command) in enumerate(buttons, start=1):
             self.add(
-                self.button(self.main, text, cmd),
+                self.button(group, text, command),
                 row=row,
-                column=col,
-                columnspan=span,
-                padx=6,
-                pady=(20, 6) if row == 0 else 6,
+                column=0,
+                padx=4,
+                pady=4,
                 sticky="nsew",
             )
 
+    def create_motion_section(self) -> None:
+        motion = self.section(self.main, 2, 0, NCOLS)
+
+        for c in range(NCOLS):
+            motion.grid_columnconfigure(c, weight=1, uniform="motion")
+        for r, wt in enumerate([0, 2, 4]):
+            motion.grid_rowconfigure(r, weight=wt)
+
         self.player = self.add(
             ctk.CTkSegmentedButton(
-                self.main,
+                motion,
                 values=["PLAY", "PAUSE", "STOP"],
-                command=lambda x: self._button_command(lambda: self.do({x: None})),
+                command=lambda x: self._button_command(lambda: self.do(x.lower())),
                 font=self.font,
             ),
-            row=4,
+            row=1,
             column=0,
             columnspan=NCOLS,
-            padx=6,
-            pady=10,
+            padx=12,
+            pady=(2, 10),
             sticky="nsew",
         )
 
         self.estop_button = self.add(
             self.button(
-                self.main,
+                motion,
                 "ESTOP",
-                lambda: self.do({"ESTOP": None}),
+                lambda: self.do("estop"),
                 fg_color="#a50000",
                 hover_color="#FF0000",
+                font=ctk.CTkFont(family="Consolas", size=26, weight="bold"),
             ),
-            row=5,
+            row=2,
             column=0,
             columnspan=6,
-            rowspan=2,
-            padx=6,
-            pady=10,
+            padx=(12, 6),
+            pady=(0, 12),
             sticky="nsew",
         )
 
         self.reset_button = self.add(
             self.button(
-                self.main,
+                motion,
                 "RESET",
-                lambda: self.do({"RESET": None}),
+                lambda: self.do("reset"),
                 fg_color="#444444",
                 hover_color="#333333",
             ),
-            row=5,
+            row=2,
             column=6,
             columnspan=2,
-            rowspan=2,
-            padx=6,
-            pady=10,
+            padx=(6, 12),
+            pady=(0, 12),
             sticky="nsew",
         )
 
+    def create_input_section(self) -> None:
+        panel = self.section(self.main, 4, 0, NCOLS)
+
+        for c, wt in enumerate([0, 2, 0, 2, 2, 1, 1]):
+            panel.grid_columnconfigure(c, weight=wt, uniform="inputs" if wt else None)
+        panel.grid_rowconfigure(1, weight=1)
+
         self.add(
-            self.label(self.main, "Δθ :", anchor="e"),
-            row=7,
+            self.label(panel, "SELECT", anchor="w", text_color="#b0b0b0"),
+            row=1,
             column=0,
-            padx=(6, 4),
-            pady=(6, 12),
-            sticky="e",
-        )
-
-        self.jog_step_entry = self.add(
-            self.entry(self.main, f"{INPUTS['JOG_STEP_SIZE']['default']:g}"),
-            row=7,
-            column=1,
-            padx=4,
-            pady=(6, 12),
-            sticky="nsew",
-        )
-        self.jog_step_entry.bind("<Return>", self.set_jog_step_size)
-
-        self.add(
-            self.label(
-                self.main,
-                INPUTS["JOG_STEP_SIZE"]["unit"],
-                font=self.unit_font,
-                text_color="#b0b0b0",
-                anchor="w",
-            ),
-            row=7,
-            column=2,
-            padx=(4, 6),
-            pady=(6, 12),
+            padx=(12, 6),
+            pady=(8, 14),
             sticky="w",
         )
 
-        self.set_jog_step_button = self.add(
-            self.button(self.main, "SET\nSTEP", self.set_jog_step_size),
-            row=7,
+        self.input_selector = self.add(
+            ctk.CTkOptionMenu(
+                panel,
+                values=INPUT_MENU_VALUES,
+                command=self.select_input,
+                font=self.font,
+                dropdown_font=self.font,
+                corner_radius=6,
+            ),
+            row=1,
+            column=1,
+            padx=6,
+            pady=(8, 14),
+            sticky="ew",
+        )
+        self.input_selector.set(INPUT_LABELS[self.selected_input])
+
+        self.add(
+            self.label(panel, "VALUE", anchor="w", text_color="#b0b0b0"),
+            row=1,
+            column=2,
+            padx=(14, 6),
+            pady=(8, 14),
+            sticky="w",
+        )
+
+        self.input_entry = self.add(
+            self.entry(panel, f"{self.input_values[self.selected_input]:g}"),
+            row=1,
             column=3,
             padx=6,
-            pady=(6, 12),
-            sticky="nsew",
+            pady=(8, 14),
+            sticky="ew",
         )
+        self.input_entry.bind("<Return>", self.set_selected_input)
 
-        self.gain_frame = self.add(
-            ctk.CTkFrame(self.main, fg_color="transparent"),
-            row=8,
-            column=0,
-            columnspan=NCOLS,
-            padx=0,
-            pady=(0, 6),
-            sticky="nsew",
-        )
-
-        for c, wt in enumerate([1, 0, 4, 0, 0, 4, 0, 1]):
-            self.gain_frame.grid_columnconfigure(c, weight=wt)
-
-        for r in range(2):
-            self.gain_frame.grid_rowconfigure(r, weight=1)
-
-        self.get_gains_button = self.add(
-            self.button(self.gain_frame, "GET\nGAINS", lambda: self.emit({"GET_GAINS": None})),
-            row=0,
-            column=0,
-            rowspan=2,
+        self.input_info = self.add(
+            self.label(panel, "", anchor="w", text_color="#b0b0b0"),
+            row=1,
+            column=4,
             padx=6,
-            pady=4,
-            sticky="nsew",
+            pady=(8, 14),
+            sticky="ew",
         )
 
-        self.p_entry = self.make_gain(0, 1, "P", "Kₚ")
-        self.d_entry = self.make_gain(0, 4, "D", "K_d")
-        self.k_entry = self.make_gain(1, 1, "K", "Kᵥ")
-        self.f_c_entry = self.make_gain(1, 4, "Fc", "f_c")
-
-        self.set_gains_button = self.add(
-            self.button(self.gain_frame, "SET\nGAINS", self.set_gains),
-            row=0,
-            column=7,
-            rowspan=2,
+        self.get_input_button = self.add(
+            self.button(panel, "GET", self.get_selected_input),
+            row=1,
+            column=5,
             padx=6,
-            pady=4,
+            pady=(8, 14),
             sticky="nsew",
         )
 
-        self.input_widgets = {
-            "JOG_STEP_SIZE": self.jog_step_entry,
-            "P": self.p_entry,
-            "D": self.d_entry,
-            "K": self.k_entry,
-            "Fc": self.f_c_entry,
-        }
+        self.add(
+            self.button(panel, "SET", self.set_selected_input),
+            row=1,
+            column=6,
+            padx=6,
+            pady=(8, 14),
+            sticky="nsew",
+        )
+
+        self.input_widgets = {}
+        self.update_selected_input_state()
 
     def _selected_port(self) -> str | None:
         port = self.port_list.get()
         return None if port == "" else port
 
     def on_closing(self) -> None:
-        self.emit({"EXIT": None})
+        self.emit("cmd", "exit")
         self.running = False
 
         if self.pipe is not None:
