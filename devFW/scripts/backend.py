@@ -6,6 +6,7 @@ packet framing or robot semantics. One backend == one serial connection.
 import re
 import queue
 import threading
+import logging
 from typing import Callable
 
 import serial
@@ -14,6 +15,8 @@ from usbx import usb, Device
 
 TEENSY_VID = 0x16C0
 TEENSY_PIDS = {0x0483}
+
+log = logging.getLogger(__name__)
 
 
 def _is_teensy(vid, pid) -> bool:
@@ -37,9 +40,9 @@ class SerialBackend:
         self._threads: list[threading.Thread] = []
 
         # callbacks, set by the owner (Robot). Default no-ops.
-        self.on_rx:    Callable[[bytes], None] = lambda data: None     # consumer thread
+        self.on_rx: Callable[[bytes], None] = lambda data: None
         self.on_ports: Callable[[list[str]], None] = lambda ports: None
-        self.on_lost:  Callable[[], None] = lambda: None
+        self.on_lost: Callable[[], None] = lambda: None
 
     # ---- state ----
 
@@ -60,7 +63,7 @@ class SerialBackend:
         if self.is_connected:
             return True
         if not self.portStr:
-            print("[backend] no port set")
+            log.warning("no port set")
             return False
 
         try:
@@ -68,20 +71,19 @@ class SerialBackend:
             self.port.reset_input_buffer()
             self.port.reset_output_buffer()
         except serial.SerialException as e:
-            print(f"[backend] cannot open {self.portStr}: {e}")
+            log.error("cannot open %s: %s", self.portStr, e)
             return False
         except ValueError as e:
-            print(f"[backend] bad port config: {e}")
+            log.error("bad port config: %s", e)
             return False
 
-        print(f"[backend] connected to {self.portStr}")
+        log.info("connected to %s", self.portStr)
 
         self.rx_q = queue.Queue()
         self.listen.set()
         self._start_threads()
 
         return True
-
 
     def disconnect(self) -> None:
         self.listen.clear()
@@ -98,7 +100,10 @@ class SerialBackend:
             self.rx_q.put(None)
 
         for t in self._threads:
-            t.join()
+            t.join(timeout=1.0)
+
+            if t.is_alive():
+                log.warning("serial thread did not stop cleanly: %s", t.name)
 
         self._threads.clear()
         self._close_port()
@@ -109,9 +114,9 @@ class SerialBackend:
             try:
                 self.port.close()
             except serial.SerialException as e:
-                print(f"[backend] error closing {self.portStr}: {e}")
+                log.error("error closing %s: %s", self.portStr, e)
 
-        # ---- threads ----
+    # ---- threads ----
 
     def _start_threads(self) -> None:
         self._threads = [
@@ -130,16 +135,16 @@ class SerialBackend:
                 if data:
                     self.rx_q.put(data)
         except serial.SerialException as e:
-            print(f"[backend] serial lost: {e}")
+            log.error("serial lost: %s", e)
             self._handle_lost()
         except Exception as e:
-            print(f"[backend] reader crashed: {e!r}")
+            log.exception("reader crashed: %r", e)
             self._handle_lost()
 
     def _handle_lost(self) -> None:
         self.listen.clear()
-        self._close_port()           # is_connected -> False
-        self.rx_q.put(None)          # tear down consumer
+        self._close_port()
+        self.rx_q.put(None)
         self.on_lost()
 
     def _consumer(self) -> None:
@@ -154,20 +159,20 @@ class SerialBackend:
 
     def write(self, data: bytes) -> bool:
         if not self.is_connected:
-            print("[backend] write: not connected")
+            log.error("write failed: not connected")
             return False
         try:
             n = self.port.write(data) or 0
             self.port.flush()
             return n == len(data)
         except serial.SerialTimeoutException:
-            print("[backend] write timed out")
+            log.error("write timed out")
             return False
         except serial.PortNotOpenError:
-            print("[backend] write: port not open")
+            log.error("write failed: port not open")
             return False
         except serial.SerialException as e:
-            print(f"[backend] write: serial error: {e}")
+            log.error("write failed: serial error: %s", e)
             return False
 
     # ---- usb discovery ----
@@ -176,7 +181,7 @@ class SerialBackend:
         usb.on_connected(self._on_usb_change)
         usb.on_disconnected(self._on_usb_change)
         usb.start_monitor()  # type: ignore
-        self.on_ports(teensy_ports())     # initial list
+        self.on_ports(teensy_ports())
 
     def stop_monitor(self) -> None:
         usb.on_connected(None)

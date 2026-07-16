@@ -29,6 +29,58 @@ class NumpyLike(Protocol):
 
 Float6: TypeAlias = Sequence[float] | NumpyLike
 
+GET_PARAM_BASE = 0x20
+SET_PARAM_BASE = 0x40
+
+
+class ParamId(IntEnum):
+    JOG_STEP = 0x00
+    THETA = 0x01
+    KP = 0x02
+    KD = 0x03
+    KV = 0x04
+    FC = 0x05
+    CONTROLLER = 0x06
+    CALIBRATION_LEVEL = 0x07
+    PLAYHEAD = 0x08
+    TRAJECTORY_CAPACITY = 0x09
+
+
+PARAM_SPECS = {
+    "jog_step": (ParamId.JOG_STEP, "f32", None),
+    "theta": (ParamId.THETA, "f32", None),
+    "Kp": (ParamId.KP, "f32", None),
+    "Kd": (ParamId.KD, "f32", None),
+    "Kv": (ParamId.KV, "f32", None),
+    "Fc": (ParamId.FC, "f32", None),
+    "controller": (ParamId.CONTROLLER, "u8", (1, 3)),
+    "calibration_level": (ParamId.CALIBRATION_LEVEL, "u8", (0, 6)),
+    "playhead": (ParamId.PLAYHEAD, "f32", None),
+    "trajectory_capacity": (ParamId.TRAJECTORY_CAPACITY, "u32", None),
+}
+
+PARAM_READONLY = {
+    "trajectory_capacity",
+}
+
+PARAM_ALIASES = {
+    "jog_step": "jog_step",
+    "jog_step_size": "jog_step",
+    "theta": "theta",
+    "kp": "Kp",
+    "kd": "Kd",
+    "kv": "Kv",
+    "fc": "Fc",
+    "controller": "controller",
+    "controller_type": "controller",
+    "calibration_level": "calibration_level",
+    "cal_level": "calibration_level",
+    "playhead": "playhead",
+    "trajectory_capacity": "trajectory_capacity",
+    "traj_capacity": "trajectory_capacity",
+    "capacity": "trajectory_capacity",
+}
+
 
 class MsgId(IntEnum):
     ENABLE = 0x01
@@ -44,31 +96,77 @@ class MsgId(IntEnum):
     JOG_UP = 0x0B
     JOG_DOWN = 0x0C
 
-    GET_STATUS_MASTER = 0x0D
-    GET_STATUS_SLAVES = 0x0E
+    GET_JOG_STEP_SIZE = GET_PARAM_BASE + ParamId.JOG_STEP
+    GET_THETA = GET_PARAM_BASE + ParamId.THETA
+    GET_KP = GET_PARAM_BASE + ParamId.KP
+    GET_KD = GET_PARAM_BASE + ParamId.KD
+    GET_KV = GET_PARAM_BASE + ParamId.KV
+    GET_FC = GET_PARAM_BASE + ParamId.FC
+    GET_CONTROLLER = GET_PARAM_BASE + ParamId.CONTROLLER
+    GET_CALIBRATION_LEVEL = GET_PARAM_BASE + ParamId.CALIBRATION_LEVEL
+    GET_PLAYHEAD = GET_PARAM_BASE + ParamId.PLAYHEAD
+    GET_TRAJECTORY_CAPACITY = GET_PARAM_BASE + ParamId.TRAJECTORY_CAPACITY
 
-    GET_JOG_STEP_SIZE = 0x10
-    GET_THETA = 0x11
-    GET_KP = 0x12
-    GET_KD = 0x13
-    GET_KV = 0x14
-    GET_FC = 0x15
+    SET_JOG_STEP_SIZE = SET_PARAM_BASE + ParamId.JOG_STEP
+    SET_THETA = SET_PARAM_BASE + ParamId.THETA
+    SET_KP = SET_PARAM_BASE + ParamId.KP
+    SET_KD = SET_PARAM_BASE + ParamId.KD
+    SET_KV = SET_PARAM_BASE + ParamId.KV
+    SET_FC = SET_PARAM_BASE + ParamId.FC
+    SET_CONTROLLER = SET_PARAM_BASE + ParamId.CONTROLLER
+    SET_CALIBRATION_LEVEL = SET_PARAM_BASE + ParamId.CALIBRATION_LEVEL
+    SET_PLAYHEAD = SET_PARAM_BASE + ParamId.PLAYHEAD
+    SET_TRAJECTORY_CAPACITY = SET_PARAM_BASE + ParamId.TRAJECTORY_CAPACITY
 
-    SET_JOG_STEP_SIZE = 0x20
-    STORE = 0x21
-    VALIDATE = 0x22
+    STORE = 0x60
+    VALIDATE = 0x61
 
-    SET_THETA = 0x23
-    MOVE6 = 0x24
-    MOVEFF = 0x25
+    LOG_DEBUG = 0x80
+    LOG_INFO = 0x81
+    LOG_WARNING = 0x82
+    LOG_ERROR = 0x83
+    LOG_CRITICAL = 0x84
 
-    AXIS_GAINS = 0x26
-    SET_TRAJ_CURSOR = 0x27
-    SET_KP = 0x28
-    SET_KD = 0x29
-    SET_KV = 0x2A
-    SET_FC = 0x2B
-    LOG = 0x80
+
+LOG_MSG_LEVELS = {
+    MsgId.LOG_DEBUG: ("DEBUG", 10),
+    MsgId.LOG_INFO: ("INFO", 20),
+    MsgId.LOG_WARNING: ("WARNING", 30),
+    MsgId.LOG_ERROR: ("ERROR", 40),
+    MsgId.LOG_CRITICAL: ("CRITICAL", 50),
+}
+
+
+def is_log_msgid(msgid: MsgId | int) -> bool:
+    try:
+        msg = MsgId(msgid)
+    except ValueError:
+        return False
+
+    return msg in LOG_MSG_LEVELS
+
+
+def log_msgid_for_level(level: str | int) -> MsgId:
+    if isinstance(level, int):
+        if level >= 50:
+            return MsgId.LOG_CRITICAL
+        if level >= 40:
+            return MsgId.LOG_ERROR
+        if level >= 30:
+            return MsgId.LOG_WARNING
+        if level >= 20:
+            return MsgId.LOG_INFO
+        return MsgId.LOG_DEBUG
+
+    token = str(level).strip().upper()
+    return {
+        "DEBUG": MsgId.LOG_DEBUG,
+        "INFO": MsgId.LOG_INFO,
+        "WARNING": MsgId.LOG_WARNING,
+        "WARN": MsgId.LOG_WARNING,
+        "ERROR": MsgId.LOG_ERROR,
+        "CRITICAL": MsgId.LOG_CRITICAL,
+    }.get(token, MsgId.LOG_INFO)
 
 
 def crc16(data: bytes | bytearray | memoryview) -> int:
@@ -113,6 +211,12 @@ def f32(x: float) -> bytes:
     return pack("<f", x)
 
 
+def u8(x: int) -> bytes:
+    if not 0 <= x <= 0xFF:
+        raise ValueError("uint8 out of range")
+    return bytes((x,))
+
+
 def f6(xs: Float6) -> bytes:
     if hasattr(xs, "shape") and hasattr(xs, "reshape"):
         shape = tuple(int(i) for i in xs.shape)  # type: ignore
@@ -134,6 +238,77 @@ def f6(xs: Float6) -> bytes:
     return pack("<6f", *(float(x) for x in vals))
 
 
+def param_name(name: str) -> str:
+    key = str(name).strip().lower()
+    try:
+        return PARAM_ALIASES[key]
+    except KeyError as exc:
+        raise ValueError(f"unknown parameter: {name!r}") from exc
+
+
+def param_id(name: str) -> ParamId:
+    return PARAM_SPECS[param_name(name)][0]
+
+
+def param_kind(name: str) -> str:
+    return PARAM_SPECS[param_name(name)][1]
+
+
+def param_range(name: str) -> tuple[int, int] | None:
+    return PARAM_SPECS[param_name(name)][2]
+
+
+def param_readonly(name: str) -> bool:
+    return param_name(name) in PARAM_READONLY
+
+
+def get_param_msgid(name: str) -> MsgId:
+    return MsgId(GET_PARAM_BASE + int(param_id(name)))
+
+
+def set_param_msgid(name: str) -> MsgId:
+    return MsgId(SET_PARAM_BASE + int(param_id(name)))
+
+
+def _u8_param_payload(name: str, value: int | float) -> bytes:
+    raw = float(value)
+
+    if not raw.is_integer():
+        raise ValueError(f"{param_name(name)} must be an integer")
+
+    v = int(raw)
+    limits = param_range(name)
+
+    if limits and not limits[0] <= v <= limits[1]:
+        raise ValueError(f"{param_name(name)} must be in range {limits[0]}..{limits[1]}")
+
+    return u8(v)
+
+
+def get_param(seq: int, name: str) -> bytes:
+    return packet(seq, get_param_msgid(name))
+
+
+def set_param(seq: int, name: str, value: int | float) -> bytes:
+    canonical = param_name(name)
+
+    if param_readonly(canonical):
+        raise ValueError(f"{canonical} is read-only")
+
+    kind = param_kind(canonical)
+
+    if kind == "u8":
+        payload = _u8_param_payload(canonical, value)
+    elif kind == "f32":
+        payload = f32(float(value))
+    elif kind == "u32":
+        payload = u32(int(value))
+    else:
+        raise ValueError(f"unsupported parameter kind {kind!r} for {canonical}")
+
+    return packet(seq, set_param_msgid(canonical), payload)
+
+
 # simple command packets
 
 def enable(seq: int) -> bytes: return packet(seq, MsgId.ENABLE)
@@ -148,50 +323,95 @@ def estop(seq: int) -> bytes: return packet(seq, MsgId.ESTOP)
 def reset(seq: int) -> bytes: return packet(seq, MsgId.RESET)
 def jog_up(seq: int) -> bytes: return packet(seq, MsgId.JOG_UP)
 def jog_down(seq: int) -> bytes: return packet(seq, MsgId.JOG_DOWN)
-def get_status_master(seq: int) -> bytes: return packet(seq, MsgId.GET_STATUS_MASTER)
-def get_status_slaves(seq: int) -> bytes: return packet(seq, MsgId.GET_STATUS_SLAVES)
-def get_jog_step_size(seq: int) -> bytes: return packet(seq, MsgId.GET_JOG_STEP_SIZE)
-def get_theta(seq: int) -> bytes: return packet(seq, MsgId.GET_THETA)
-def get_kp(seq: int) -> bytes: return packet(seq, MsgId.GET_KP)
-def get_kd(seq: int) -> bytes: return packet(seq, MsgId.GET_KD)
-def get_kv(seq: int) -> bytes: return packet(seq, MsgId.GET_KV)
-def get_fc(seq: int) -> bytes: return packet(seq, MsgId.GET_FC)
+def get_jog_step_size(seq: int) -> bytes: return get_param(seq, "jog_step")
+def get_theta(seq: int) -> bytes: return get_param(seq, "theta")
+def get_kp(seq: int) -> bytes: return get_param(seq, "Kp")
+def get_kd(seq: int) -> bytes: return get_param(seq, "Kd")
+def get_kv(seq: int) -> bytes: return get_param(seq, "Kv")
+def get_fc(seq: int) -> bytes: return get_param(seq, "Fc")
+def get_controller(seq: int) -> bytes: return get_param(seq, "controller")
+def get_calibration_level(seq: int) -> bytes: return get_param(seq, "calibration_level")
+def get_playhead(seq: int) -> bytes: return get_param(seq, "playhead")
+def get_trajectory_capacity(seq: int) -> bytes: return get_param(seq, "trajectory_capacity")
+
+
+def msg_param_name(msgid: MsgId | int) -> str | None:
+    raw = int(msgid)
+
+    if GET_PARAM_BASE <= raw < GET_PARAM_BASE + len(ParamId):
+        param = ParamId(raw - GET_PARAM_BASE)
+    elif SET_PARAM_BASE <= raw < SET_PARAM_BASE + len(ParamId):
+        param = ParamId(raw - SET_PARAM_BASE)
+    else:
+        return None
+
+    for name, spec in PARAM_SPECS.items():
+        if spec[0] == param:
+            return name
+
+    return None
+
+
+def decode_param_payload(name: str, payload: bytes | bytearray | memoryview) -> int | float | None:
+    kind = param_kind(name)
+    data = bytes(payload)
+
+    if kind == "u8":
+        return data[0] if data else 0
+
+    if kind == "u32":
+        if len(data) < 4:
+            return None
+        return int.from_bytes(data[:4], "little")
+
+    if kind == "f32":
+        if len(data) < 4:
+            return None
+        from struct import unpack
+        return unpack("<f", data[:4])[0]
+
+    return None
 
 
 # typed payload packets
 
 def set_jog_step_size(seq: int, step: float) -> bytes:
-    return packet(seq, MsgId.SET_JOG_STEP_SIZE, f32(step))
+    return set_param(seq, "jog_step", step)
 
 def set_theta(seq: int, theta: float) -> bytes:
-    return packet(seq, MsgId.SET_THETA, f32(theta))
+    return set_param(seq, "theta", theta)
 
 def set_kp(seq: int, kp: float) -> bytes:
-    return packet(seq, MsgId.SET_KP, f32(kp))
+    return set_param(seq, "Kp", kp)
 
 def set_kd(seq: int, kd: float) -> bytes:
-    return packet(seq, MsgId.SET_KD, f32(kd))
+    return set_param(seq, "Kd", kd)
 
 def set_kv(seq: int, kv: float) -> bytes:
-    return packet(seq, MsgId.SET_KV, f32(kv))
+    return set_param(seq, "Kv", kv)
 
 def set_fc(seq: int, fc: float) -> bytes:
-    return packet(seq, MsgId.SET_FC, f32(fc))
+    return set_param(seq, "Fc", fc)
+
+def set_controller(seq: int, controller_type: int) -> bytes:
+    return set_param(seq, "controller", controller_type)
+
+def set_calibration_level(seq: int, level: int) -> bytes:
+    return set_param(seq, "calibration_level", level)
+
+def set_playhead(seq: int, playhead: float) -> bytes:
+    return set_param(seq, "playhead", playhead)
 
 def store(seq: int, row: int, theta: Float6, omega: Float6) -> bytes:
     return packet(seq, MsgId.STORE, u32(row) + f6(theta) + f6(omega))
 
-def validate(seq: int, length: int, crc32_value: int) -> bytes:
-    return packet(seq, MsgId.VALIDATE, u32(length) + u32(crc32_value))
+def validate(seq: int, length: int, crc32_values: Sequence[int]) -> bytes:
+    values = list(crc32_values)
 
-def move6(seq: int, theta: Float6) -> bytes:
-    return packet(seq, MsgId.MOVE6, f6(theta))
+    if len(values) != 3:
+        raise ValueError(f"validate needs 3 pair CRC32 values, got {len(values)}")
 
-def moveff(seq: int, theta: Float6, omega: Float6) -> bytes:
-    return packet(seq, MsgId.MOVEFF, f6(theta) + f6(omega))
-
-def traj_index(seq: int, index: float) -> bytes:
-    return packet(seq, MsgId.SET_TRAJ_CURSOR, f32(index))
+    return packet(seq, MsgId.VALIDATE, u32(length) + b"".join(u32(value & 0xFFFFFFFF) for value in values))
 
 
 
@@ -228,14 +448,15 @@ if __name__ == "__main__":
         (reset, MsgId.RESET),
         (jog_up, MsgId.JOG_UP),
         (jog_down, MsgId.JOG_DOWN),
-        (get_status_master, MsgId.GET_STATUS_MASTER),
-        (get_status_slaves, MsgId.GET_STATUS_SLAVES),
         (get_jog_step_size, MsgId.GET_JOG_STEP_SIZE),
         (get_theta, MsgId.GET_THETA),
         (get_kp, MsgId.GET_KP),
         (get_kd, MsgId.GET_KD),
         (get_kv, MsgId.GET_KV),
         (get_fc, MsgId.GET_FC),
+        (get_controller, MsgId.GET_CONTROLLER),
+        (get_calibration_level, MsgId.GET_CALIBRATION_LEVEL),
+        (get_playhead, MsgId.GET_PLAYHEAD),
     ]
 
     for seq, (fn, msgid) in enumerate(simple):
@@ -251,15 +472,12 @@ if __name__ == "__main__":
     check(p, 21, MsgId.SET_THETA, f32(12.5))
     assert isclose(unpack("<f", p[PAYLOAD_IDX:PAYLOAD_IDX + 4])[0], 12.5)
 
-    p = traj_index(23, 42.25)
-    check(p, 23, MsgId.SET_TRAJ_CURSOR, f32(42.25))
-    assert isclose(unpack("<f", p[PAYLOAD_IDX:PAYLOAD_IDX + 4])[0], 42.25)
-
     scalar_sets = [
         (set_kp, MsgId.SET_KP, 2.2),
         (set_kd, MsgId.SET_KD, 3.3),
         (set_kv, MsgId.SET_KV, 1.1),
         (set_fc, MsgId.SET_FC, 50.0),
+        (set_playhead, MsgId.SET_PLAYHEAD, 123.0),
     ]
 
     for i, (fn, msgid, value) in enumerate(scalar_sets, start=24):
@@ -267,23 +485,22 @@ if __name__ == "__main__":
         check(p, i, msgid, f32(value))
         assert isclose(unpack("<f", p[PAYLOAD_IDX:PAYLOAD_IDX + 4])[0], value, rel_tol=1e-6)
 
+    p = set_controller(28, 2)
+    check(p, 28, MsgId.SET_CONTROLLER, u8(2))
+
+    p = set_calibration_level(29, 4)
+    check(p, 29, MsgId.SET_CALIBRATION_LEVEL, u8(4))
+
+    p = get_param(30, "cal_level")
+    check(p, 30, MsgId.GET_CALIBRATION_LEVEL)
+
+    p = set_param(31, "controller_type", 3)
+    check(p, 31, MsgId.SET_CONTROLLER, u8(3))
+
     # ----- 6-float payloads -----
 
     theta = [1, 2, 3, 4, 5, 6]
     omega = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
-
-    p = move6(30, theta)
-    check(p, 30, MsgId.MOVE6, f6(theta))
-    assert unpack("<6f", p[PAYLOAD_IDX:PAYLOAD_IDX + 24]) == unpack("<6f", f6(theta))
-
-    p = moveff(31, theta, omega)
-    check(p, 31, MsgId.MOVEFF, f6(theta) + f6(omega))
-
-    vals = unpack("<12f", p[PAYLOAD_IDX:PAYLOAD_IDX + 48])
-    for a, b in zip(vals[:6], theta):
-        assert isclose(a, b, rel_tol=1e-6)
-    for a, b in zip(vals[6:], omega):
-        assert isclose(a, b, rel_tol=1e-6)
 
     # ----- store -----
 
@@ -302,19 +519,19 @@ if __name__ == "__main__":
 
     # ----- validate -----
 
-    p = validate(50, 1000, 0x12345678)
-    check(p, 50, MsgId.VALIDATE, u32(1000) + u32(0x12345678))
+    p = validate(50, 1000, [0x12345678, 0x23456789, 0x3456789A])
+    check(p, 50, MsgId.VALIDATE, u32(1000) + u32(0x12345678) + u32(0x23456789) + u32(0x3456789A))
 
-    length, crc32_value = unpack("<II", p[PAYLOAD_IDX:PAYLOAD_IDX + 8])
+    length, crc0, crc1, crc2 = unpack("<IIII", p[PAYLOAD_IDX:PAYLOAD_IDX + 16])
     assert length == 1000
-    assert crc32_value == 0x12345678
+    assert [crc0, crc1, crc2] == [0x12345678, 0x23456789, 0x3456789A]
 
 
 
-    # ----- accepted Python shapes -----
+    # ----- accepted Float6 shapes -----
 
-    check(move6(80, [[1], [2], [3], [4], [5], [6]]), 80, MsgId.MOVE6, f6(theta)) # type:ignore[arg-type]
-    check(move6(81, [[1, 2, 3, 4, 5, 6]]), 81, MsgId.MOVE6, f6(theta))# type:ignore[arg-type]
+    assert f6([[1], [2], [3], [4], [5], [6]]) == f6(theta) # type:ignore[arg-type]
+    assert f6([[1, 2, 3, 4, 5, 6]]) == f6(theta)# type:ignore[arg-type]
 
     # ----- accepted NumPy shapes, if NumPy is installed -----
 
@@ -325,9 +542,9 @@ if __name__ == "__main__":
         b = np.array([[1], [2], [3], [4], [5], [6]], dtype=np.float32)
         c = np.array([[1, 2, 3, 4, 5, 6]], dtype=np.float32)
 
-        check(move6(90, a), 90, MsgId.MOVE6, f6(theta))
-        check(move6(91, b), 91, MsgId.MOVE6, f6(theta))
-        check(move6(92, c), 92, MsgId.MOVE6, f6(theta))
+        assert f6(a) == f6(theta)
+        assert f6(b) == f6(theta)
+        assert f6(c) == f6(theta)
 
     except ImportError:
         pass
@@ -353,13 +570,13 @@ if __name__ == "__main__":
         pass
 
     try:
-        packet(0, MsgId.LOG, bytes(PAYLOAD_LEN + 1))
+        packet(0, MsgId.ENABLE, bytes(PAYLOAD_LEN + 1))
         raise AssertionError("oversized payload should fail")
     except ValueError:
         pass
 
     try:
-        move6(0, [1, 2, 3])
+        f6([1, 2, 3])
         raise AssertionError("bad float6 length should fail")
     except ValueError:
         pass
@@ -373,6 +590,18 @@ if __name__ == "__main__":
     try:
         u32(0x1_0000_0000)
         raise AssertionError("uint32 overflow should fail")
+    except ValueError:
+        pass
+
+    try:
+        set_controller(0, 4)
+        raise AssertionError("bad controller type should fail")
+    except ValueError:
+        pass
+
+    try:
+        set_calibration_level(0, 7)
+        raise AssertionError("bad calibration level should fail")
     except ValueError:
         pass
 

@@ -1,0 +1,35 @@
+Stewart platform control notes
+==============================
+
+Calibration
+-----------
+- Calibration is not a normal streamed command.
+- All 6 arms begin from the droop position.
+- Calibration must be a synchronized multi-axis state machine coordinated by MuC.
+- SuCs/axes should not freely advance through calibration. MuC sets a target calibration stage, each axis works only until that stage condition is satisfied, then holds tight until MuC advances the group.
+- Initial calibration stage is 0.
+- Edge/angle capture sequence per axis:
+  1. Move from droop until first rising edge is detected; record angle 1.
+  2. Continue in same direction until falling edge is detected; record angle 2.
+  3. Reverse direction until rising edge is detected again; record angle 3.
+  4. Continue in reverse until falling edge is detected; record angle 4.
+- Once all required angles are recorded, compute the mean-derived offset from random motor init zero to body zero.
+- Positive motor direction is axis-dependent. Some axes have reversed positive direction, so calibration must apply per-axis sign/direction metadata.
+- Mechanical safety concern: if one axis misses an edge/state transition and keeps moving while others wait, it can damage an arm, motor, or gearbox. Calibration needs explicit stage feedback and timeout/fault handling.
+- Feedback will have at least two categories: param feedback and state feedback. Details TBD.
+
+Trajectory upload / storage
+---------------------------
+- PC upload still expands an N x 6 trajectory into store packets plus validation, but MuC must route storage by slave/axis pair.
+- Each SuC stores only the two axes it drives:
+  - SuC1: axis pair TBD.
+  - SuC2: axis pair TBD.
+  - SuC3: axis pair TBD.
+- Validation should not be one global CRC only. Use 3 CRCs, one per slave trajectory segment, because each slave stores its own axis pair.
+- Need update protocol for validate payload or add per-slave validate messages.
+
+Architecture reminders
+----------------------
+- PC sends platform-level intent to MuC.
+- MuC owns routing, synchronization, stage barriers, and safety decisions.
+- SuCs execute their local two-axis work and report state/param feedback upward.

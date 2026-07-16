@@ -1,4 +1,5 @@
 import threading
+import logging
 import numpy as np
 import customtkinter as ctk
 from tkinter import filedialog
@@ -13,6 +14,8 @@ INPUTS = {
     "Kd":            {"lo": 0.0, "hi": 100.0,  "default": 1.0,  "unit": ""},
     "Kv":            {"lo": 0.0, "hi": 1000.0, "default": 0.0,  "unit": ""},
     "Fc":            {"lo": 0.0, "hi": 2000.0, "default": 50.0, "unit": "Hz"},
+    "CONTROLLER":    {"lo": 1.0, "hi": 3.0,    "default": 1.0,  "unit": "type"},
+    "CAL_LEVEL":     {"lo": 0.0, "hi": 6.0,    "default": 0.0,  "unit": "stage"},
 }
 
 INPUT_COLUMNS = (
@@ -22,6 +25,8 @@ INPUT_COLUMNS = (
     ("Kd", "Kd", "Kd"),
     ("Kv", "Kv", "Kv"),
     ("Fc", "Fc", "Fc"),
+    ("CONTROLLER", "CTRL TYPE", "controller"),
+    ("CAL_LEVEL", "CAL LEVEL", "calibration_level"),
 )
 INPUT_LABELS = {name: label for name, label, _ in INPUT_COLUMNS}
 INPUT_NAMES_BY_LABEL = {label: name for name, label, _ in INPUT_COLUMNS}
@@ -29,6 +34,8 @@ INPUT_TARGETS = {name: target for name, _, target in INPUT_COLUMNS}
 INPUT_MENU_VALUES = [label for _, label, _ in INPUT_COLUMNS]
 
 UPLOAD_DIR = None
+
+log = logging.getLogger(__name__)
 
 
 def parse_float(name: str, raw) -> float | None:
@@ -125,9 +132,12 @@ class App(ctk.CTk):
         msg = {"event": event, "value": value}
 
         if self.pipe is not None:
-            self.pipe.send(msg)
+            try:
+                self.pipe.send(msg)
+            except (BrokenPipeError, EOFError, OSError):
+                log.warning("robot pipe closed while sending %s", msg)
         else:
-            print(msg)
+            log.debug("ui event: %s", msg)
 
     def do(self, command: str) -> None:
         if command == "stop":
@@ -140,7 +150,7 @@ class App(ctk.CTk):
             while True:
                 msg = self.pipe.recv()
                 self.after(0, self._handle_server_msg, msg)
-        except EOFError:
+        except (EOFError, OSError):
             pass
 
     def _handle_server_msg(self, msg: dict) -> None:
@@ -151,34 +161,27 @@ class App(ctk.CTk):
             case {"PACKET": _}:
                 pass   # TODO: telemetry display
             case _:
-                print("Received from server:", msg)
+                log.debug("server message: %s", msg)
 
     def restore_entry(self, name: str) -> None:
-        entry = self.input_entry if hasattr(self, "input_entry") else self.input_widgets[name]
-        entry.delete(0, "end")
-        entry.configure(placeholder_text=f"{self.input_values[name]:g}")
+        self.input_entry.delete(0, "end")
+        self.input_entry.configure(placeholder_text=f"{self.input_values[name]:g}")
 
     def set_entry_value(self, name: str, value: float) -> None:
         self.input_values[name] = value
 
-        if hasattr(self, "input_entry"):
-            if name == self.selected_input:
-                self.input_entry.delete(0, "end")
-                self.input_entry.configure(placeholder_text=f"{value:g}")
-        else:
-            entry = self.input_widgets[name]
-            entry.delete(0, "end")
-            entry.configure(placeholder_text=f"{value:g}")
+        if name == self.selected_input:
+            self.input_entry.delete(0, "end")
+            self.input_entry.configure(placeholder_text=f"{value:g}")
 
     def commit_values(self, *names: str) -> dict[str, float] | None:
-        if len(names) > 1 and hasattr(self, "input_entry"):
+        if len(names) > 1:
             return {name: self.input_values[name] for name in names}
 
         values = {}
 
         for name in names:
-            entry = self.input_entry if hasattr(self, "input_entry") else self.input_widgets[name]
-            raw = entry.get().strip() or self.input_values[name]
+            raw = self.input_entry.get().strip() or self.input_values[name]
 
             v = parse_float(name, raw)
             if v is None:
@@ -228,13 +231,17 @@ class App(ctk.CTk):
             info = f"{info} {unit}"
 
         self.input_info.configure(text=info)
-        self.get_input_button.configure(state="normal")
+        self.get_input_button.configure(state="normal" if limits.get("get", True) else "disabled")
 
     def update_port_list(self, ports: list[str]) -> None:
         if ports:
+            current = self.port_list.get()
+            selected = current if current in ports else ports[0]
+
             self.port_list.configure(values=ports, state="normal")
-            self.port_list.set(ports[0])
+            self.port_list.set(selected)
             self.connect_button.configure(state="normal")
+            self.emit("set", {"name": "port", "value": selected})
         else:
             self.port_list.configure(values=[""], state="disabled")
             self.port_list.set("")
@@ -538,12 +545,7 @@ class App(ctk.CTk):
             sticky="nsew",
         )
 
-        self.input_widgets = {}
         self.update_selected_input_state()
-
-    def _selected_port(self) -> str | None:
-        port = self.port_list.get()
-        return None if port == "" else port
 
     def on_closing(self) -> None:
         self.emit("cmd", "exit")

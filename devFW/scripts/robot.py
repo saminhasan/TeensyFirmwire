@@ -9,14 +9,14 @@ Frames RX bytes from Teensy and decodes valid packets into dicts.
 from __future__ import annotations
 
 from multiprocessing.connection import Connection
-from pathlib import Path
 from time import time_ns
 from typing import Callable, Any
-from zlib import crc32
+import logging
+import os
 
 import hexlink as hxlk
-import numpy as np
 from backend import SerialBackend
+from trajectory_upload import build_upload_packets
 
 
 PacketFn = Callable[..., bytes]
@@ -36,168 +36,34 @@ USB_COMMAND_PACKETS: dict[str, PacketFn] = {
     "jog_down": hxlk.jog_down,
 }
 
-PARAM_TARGETS = {
-    "jog_step": "jog_step",
-    "theta": "theta",
-    "kp": "Kp",
-    "kd": "Kd",
-    "kv": "Kv",
-    "fc": "Fc",
+PARAM_TARGETS = dict(hxlk.PARAM_ALIASES)
+
+LOG_LEVELS = {
+    "CRITICAL": logging.CRITICAL,
+    "ERROR": logging.ERROR,
+    "WARNING": logging.WARNING,
+    "INFO": logging.INFO,
+    "DEBUG": logging.DEBUG,
+    "NOTSET": logging.NOTSET,
 }
 
-GET_TARGET_PACKETS: dict[str, PacketFn] = {
-    "jog_step": hxlk.get_jog_step_size,
-    "theta": hxlk.get_theta,
-    "Kp": hxlk.get_kp,
-    "Kd": hxlk.get_kd,
-    "Kv": hxlk.get_kv,
-    "Fc": hxlk.get_fc,
-}
-
-SET_TARGET_PACKETS: dict[str, PacketFn] = {
-    "jog_step": hxlk.set_jog_step_size,
-    "theta": hxlk.set_theta,
-    "Kp": hxlk.set_kp,
-    "Kd": hxlk.set_kd,
-    "Kv": hxlk.set_kv,
-    "Fc": hxlk.set_fc,
-}
+log = logging.getLogger(__name__)
+rx_log = logging.getLogger("hexlink.rx")
 
 
-def _coerce_numeric_table(table: Any, label: str) -> np.ndarray:
-    if hasattr(table, "to_numpy"):
-        numeric = table.dropna(axis=0, how="all").dropna(axis=1, how="all")
+def _log_level(value: Any, default: int = logging.WARNING) -> int:
+    if value is None:
+        return default
 
-        import pandas as pd
+    token = str(value).strip().upper()
 
-        numeric = numeric.apply(pd.to_numeric, errors="coerce")
+    if not token:
+        return default
 
-        if len(numeric) and numeric.iloc[0].isna().all():
-            numeric = numeric.iloc[1:]
+    if token.isdigit():
+        return int(token)
 
-        numeric = numeric.dropna(axis=0, how="all").dropna(axis=1, how="all")
-
-        if numeric.isna().any().any():
-            raise ValueError(f"{label} contains blank or non-numeric cells")
-
-        data = numeric.to_numpy(dtype=float)
-    else:
-        data = np.asarray(table, dtype=float)
-
-    if data.ndim == 1 and data.size == 6:
-        data = data.reshape(1, 6)
-
-    if data.ndim != 2:
-        raise ValueError(f"{label} must be a 2D numeric table, got shape {data.shape}")
-
-    if data.shape[0] < 1:
-        raise ValueError(f"{label} has no trajectory rows")
-
-    if data.shape[1] != 6:
-        raise ValueError(f"{label} must have exactly 6 columns, got shape {data.shape}")
-
-    data = data.astype(np.float32, copy=False)
-
-    if not np.isfinite(data).all():
-        raise ValueError(f"{label} contains NaN or infinite values")
-
-    return data
-
-
-def _load_csv_like(path: Path) -> np.ndarray:
-    import pandas as pd
-
-    attempts = []
-    suffix = path.suffix.lower()
-
-    if suffix == ".tsv":
-        attempts.append({"sep": "\t"})
-    elif suffix == ".txt":
-        attempts.extend([{"sep": r"\s+"}, {"sep": None, "engine": "python"}])
-    else:
-        attempts.extend([{"sep": None, "engine": "python"}, {"sep": ","}])
-
-    errors = []
-
-    for kwargs in attempts:
-        try:
-            frame = pd.read_csv(path, header=None, comment="#", **kwargs)
-            return _coerce_numeric_table(frame, path.name)
-        except Exception as exc:
-            errors.append(str(exc))
-
-    raise ValueError(f"could not read {path.name} as numeric text: {'; '.join(errors)}")
-
-
-def _load_excel(path: Path) -> np.ndarray:
-    import pandas as pd
-
-    sheets = pd.read_excel(path, header=None, sheet_name=None)
-    errors = []
-
-    for name, frame in sheets.items():
-        try:
-            return _coerce_numeric_table(frame, f"{path.name}:{name}")
-        except ValueError as exc:
-            errors.append(str(exc))
-
-    raise ValueError(f"no sheet in {path.name} contains an N x 6 numeric table: {'; '.join(errors)}")
-
-
-def _load_npz(path: Path) -> np.ndarray:
-    with np.load(path, allow_pickle=False) as archive:
-        preferred_names = ("trajectory", "theta", "data", "arr_0")
-        names = sorted(archive.files, key=lambda name: preferred_names.index(name) if name in preferred_names else 99)
-        errors = []
-
-        for name in names:
-            try:
-                return _coerce_numeric_table(archive[name], f"{path.name}:{name}")
-            except ValueError as exc:
-                errors.append(str(exc))
-
-    raise ValueError(f"no array in {path.name} has shape N x 6: {'; '.join(errors)}")
-
-
-def _load_mat(path: Path) -> np.ndarray:
-    from scipy.io import loadmat
-
-    contents = loadmat(path)
-    errors = []
-
-    for name, value in contents.items():
-        if name.startswith("__"):
-            continue
-
-        try:
-            return _coerce_numeric_table(value, f"{path.name}:{name}")
-        except (TypeError, ValueError) as exc:
-            errors.append(str(exc))
-
-    raise ValueError(f"no numeric N x 6 variable found in {path.name}: {'; '.join(errors)}")
-
-
-def load_trajectory(path: str) -> np.ndarray:
-    file_path = Path(path).expanduser()
-
-    if not file_path.is_file():
-        raise FileNotFoundError(f"trajectory file not found: {file_path}")
-
-    suffix = file_path.suffix.lower()
-
-    match suffix:
-        case ".csv" | ".txt" | ".tsv":
-            return _load_csv_like(file_path)
-        case ".xlsx" | ".xls" | ".xlsm":
-            return _load_excel(file_path)
-        case ".npy":
-            return _coerce_numeric_table(np.load(file_path, allow_pickle=False), file_path.name)
-        case ".npz":
-            return _load_npz(file_path)
-        case ".mat":
-            return _load_mat(file_path)
-        case _:
-            raise ValueError(f"unsupported trajectory file type: {suffix or '<none>'}")
+    return LOG_LEVELS.get(token, default)
 
 
 class Robot:
@@ -206,6 +72,8 @@ class Robot:
         self.backend = SerialBackend()
         self._buf = bytearray()
         self.tx_seq = 0
+        self.rx_log_level = _log_level(os.environ.get("HEXLINK_RX_LOG_LEVEL", os.environ.get("HEXLINK_LOG_LEVEL")), logging.DEBUG)
+        self.trajectory_capacity_rows: int | None = None
 
         self.backend.on_rx = self._on_rx
         self.backend.on_ports = lambda ports: self._emit({"PORTS": ports})
@@ -234,23 +102,28 @@ class Robot:
     def connect(self, port: str | None = None) -> bool:
         self.set_port(port)
         ok = self.backend.connect()
-        print(f"[robot] connect {self.portStr}: {ok}")
+        if ok:
+            log.debug("connect %s: ok", self.portStr)
+        else:
+            log.error("connect %s: failed", self.portStr)
         return ok
 
     def disconnect(self) -> None:
         self.backend.disconnect()
-        print("[robot] disconnected")
+        log.debug("disconnected")
 
     # ---- tx ----
 
     def _tx(self, fn: PacketFn, *args: Any) -> bool:
         seq = self.tx_seq
         packet = fn(seq, *args)
+        return self._write_packet(packet)
 
+    def _write_packet(self, packet: bytes) -> bool:
         ok = self.backend.write(packet)
 
         if ok:
-            self.tx_seq = (self.tx_seq + 1) & 0xFF
+            self.tx_seq = (packet[hxlk.SEQ_IDX] + 1) & 0xFF
 
         msgid = packet[hxlk.MSGID_IDX]
         try:
@@ -258,14 +131,17 @@ class Robot:
         except ValueError:
             msg = f"UNKNOWN_0x{msgid:02X}"
 
-        print(f"[tx] ok={ok} seq={seq} msgid=0x{msgid:02X} {msg}")
+        if ok:
+            log.debug("tx ok seq=%03d msgid=0x%02X %s", packet[hxlk.SEQ_IDX], msgid, msg)
+        else:
+            log.error("tx failed seq=%03d msgid=0x%02X %s", packet[hxlk.SEQ_IDX], msgid, msg)
         return ok
 
     def send_command(self, command: str) -> bool:
         command = command.strip().lower()
         fn = USB_COMMAND_PACKETS.get(command)
         if fn is None:
-            print(f"[robot] command has no USB packet: {command!r}")
+            log.warning("command has no USB packet: %r", command)
             return False
         return self._tx(fn)
 
@@ -277,61 +153,88 @@ class Robot:
     def get_param(self, target: Any) -> bool:
         target_name = self._target(target)
         if target_name is None:
-            print(f"[robot] unknown get target: {target!r}")
+            log.warning("unknown get target: %r", target)
             return False
 
-        return self._tx(GET_TARGET_PACKETS[target_name])
+        return self._tx(hxlk.get_param, target_name)
 
     def set_param(self, target: Any, value: Any) -> bool:
         target_name = self._target(target)
 
         if target_name is None:
-            print(f"[robot] unknown set target: {target!r}")
+            log.warning("unknown set target: %r", target)
+            return False
+
+        if hxlk.param_readonly(target_name):
+            log.warning("cannot set read-only target: %s", target_name)
             return False
 
         try:
-            v = float(value)
+            if hxlk.param_kind(target_name) == "u8":
+                raw = float(value)
+                if not raw.is_integer():
+                    raise ValueError
+                v = int(raw)
+                limits = hxlk.param_range(target_name)
+                if limits and not limits[0] <= v <= limits[1]:
+                    raise ValueError
+            elif hxlk.param_kind(target_name) == "f32":
+                v = float(value)
+            else:
+                v = int(value)
         except (TypeError, ValueError):
-            print(f"[robot] bad value for {target_name}: {value!r}")
+            log.warning("bad value for %s: %r", target_name, value)
             return False
 
-        return self._tx(SET_TARGET_PACKETS[target_name], v)
+        return self._tx(hxlk.set_param, target_name, v)
 
     def upload(self, path: str) -> bool:
         try:
-            theta = load_trajectory(path)
+            packets = build_upload_packets(path, self.tx_seq)
         except Exception as exc:
-            print(f"[robot] upload rejected: {exc}")
+            log.error("upload rejected: %s", exc)
             self._emit({"UPLOAD": {"ok": False, "path": path, "error": str(exc)}})
             return False
 
-        omega = np.zeros(6, dtype=np.float32)
-        checksum = 0
+        row_count = len(packets) - 1
+        validate_packet = packets[-1]
+        crc32_values = [
+            int.from_bytes(validate_packet[hxlk.PAYLOAD_IDX + 4 + 4 * index:hxlk.PAYLOAD_IDX + 8 + 4 * index], "little")
+            for index in range(3)
+        ]
 
-        print(f"[robot] upload {path}: {len(theta)} rows")
+        if self.trajectory_capacity_rows is not None and row_count > self.trajectory_capacity_rows:
+            error = f"trajectory has {row_count} rows, capacity is {self.trajectory_capacity_rows}"
+            log.error("upload rejected: %s", error)
+            self._emit({"UPLOAD": {"ok": False, "path": path, "rows": row_count, "error": error}})
+            return False
 
-        for row, theta_row in enumerate(theta):
-            checksum = crc32(hxlk.u32(row) + hxlk.f6(theta_row) + hxlk.f6(omega), checksum)
+        log.info("upload %s: %d rows", path, row_count)
 
-            if not self._tx(hxlk.store, row, theta_row, omega):
-                error = f"store packet failed at row {row}"
-                print(f"[robot] upload failed: {error}")
-                self._emit({"UPLOAD": {"ok": False, "path": path, "rows": len(theta), "error": error}})
+        for index, packet in enumerate(packets):
+            if not self._write_packet(packet):
+                row = index if index < row_count else "validate"
+                error = f"upload packet failed at {row}"
+                log.error("upload failed: %s", error)
+                self._emit({"UPLOAD": {"ok": False, "path": path, "rows": row_count, "error": error}})
                 return False
 
-        checksum &= 0xFFFFFFFF
-        ok = self._tx(hxlk.validate, len(theta), checksum)
-
         result = {
-            "ok": ok,
+            "ok": True,
             "path": path,
-            "rows": len(theta),
-            "crc32": checksum,
+            "rows": row_count,
+            "crc32_pairs": crc32_values,
         }
 
         self._emit({"UPLOAD": result})
-        print(f"[robot] upload validate ok={ok} rows={len(theta)} crc32=0x{checksum:08X}")
-        return ok
+        log.info(
+            "upload validate sent rows=%d crc32_pairs=[0x%08X, 0x%08X, 0x%08X]",
+            row_count,
+            crc32_values[0],
+            crc32_values[1],
+            crc32_values[2],
+        )
+        return True
 
     # ---- rx: frame + decode ----
 
@@ -339,7 +242,7 @@ class Robot:
         self._buf.extend(data)
 
         while True:
-            if len(self._buf) < hxlk.PACKET_LEN:
+            if not self._buf:
                 break
 
             if self._buf[0] != hxlk.START_BYTE:
@@ -349,6 +252,12 @@ class Robot:
                     break
                 del self._buf[:idx]
                 continue
+
+            if len(self._buf) < hxlk.MSGID_IDX + 1:
+                break
+
+            if len(self._buf) < hxlk.PACKET_LEN:
+                break
 
             frame = bytes(self._buf[:hxlk.PACKET_LEN])
 
@@ -374,7 +283,7 @@ class Robot:
         except ValueError:
             msg = f"UNKNOWN_0x{msgid:02X}"
 
-        return {
+        decoded = {
             "timestamp_ns": time_ns(),
             "raw_packet": packet,
 
@@ -383,15 +292,63 @@ class Robot:
             "msg": msg,
 
             "start": packet[hxlk.START_IDX],
-            "crc16": int.from_bytes(packet[hxlk.CRC_IDX:hxlk.CRC_IDX + 2], "big"),
-
-            # Fixed-size payload field, bytes 3 .. 61. Unused tail bytes are zero.
-            "payload": packet[hxlk.PAYLOAD_IDX:hxlk.CRC_IDX],
         }
+
+        if hxlk.is_log_msgid(msgid):
+            payload = packet[hxlk.PAYLOAD_IDX:hxlk.CRC_IDX].rstrip(b"\x00")
+            text = payload.decode("utf-8", errors="replace")
+            level, levelno = hxlk.LOG_MSG_LEVELS[hxlk.MsgId(msgid)]
+
+            decoded.update({
+                "crc16": int.from_bytes(packet[hxlk.CRC_IDX:hxlk.CRC_IDX + 2], "big"),
+                "payload": payload,
+                "raw_text": text,
+                "level": level,
+                "levelno": levelno,
+                "text": text,
+            })
+            return decoded
+
+        payload = packet[hxlk.PAYLOAD_IDX:hxlk.CRC_IDX]
+
+        decoded.update({
+            "crc16": int.from_bytes(packet[hxlk.CRC_IDX:hxlk.CRC_IDX + 2], "big"),
+            "payload": payload,
+        })
+
+        param_name = hxlk.msg_param_name(msgid)
+
+        if param_name is not None:
+            decoded["param"] = param_name
+            decoded["value"] = hxlk.decode_param_payload(param_name, payload)
+
+        return decoded
+
+    def _log_rx(self, decoded: dict) -> None:
+        if hxlk.is_log_msgid(decoded["msgid"]):
+            levelno = decoded.get("levelno", logging.INFO)
+
+            if levelno >= self.rx_log_level:
+                rx_log.log(levelno, "seq=%03d %s", decoded["seq"], decoded.get("text", ""))
+
+            return
+
+        if self.rx_log_level <= logging.DEBUG:
+            rx_log.debug("seq=%03d msg=%s crc=0x%04X", decoded["seq"], decoded["msg"], decoded["crc16"])
 
     def process_packet(self, packet: bytes) -> None:
         decoded = self.decode_packet(packet)
-        print("[rx]", decoded)
+        self._log_rx(decoded)
+
+        if decoded.get("param") == "trajectory_capacity" and isinstance(decoded.get("value"), int):
+            value = int(decoded["value"])
+
+            if value > 0:
+                if self.trajectory_capacity_rows is None:
+                    self.trajectory_capacity_rows = value
+                else:
+                    self.trajectory_capacity_rows = min(self.trajectory_capacity_rows, value)
+
         self._emit({"PACKET": decoded})
 
     # ---- command dispatch ----
@@ -399,7 +356,7 @@ class Robot:
     def command_event(self, event: dict) -> bool:
         action = str(event.get("event", "")).strip().lower()
         value = event.get("value")
-        print(f"[robot] event: {event}")
+        log.debug("event: %s", event)
 
         match action:
             case "cmd":
@@ -419,7 +376,7 @@ class Robot:
 
             case "set":
                 if not isinstance(value, dict):
-                    print(f"[robot] bad set payload: {value!r}")
+                    log.warning("bad set payload: %r", value)
                 else:
                     name = value.get("name")
                     set_value = value.get("value")
@@ -433,7 +390,7 @@ class Robot:
                 self.upload(str(value or ""))
 
             case _:
-                print(f"[robot] unknown event action: {action!r}")
+                log.warning("unknown event action: %r", action)
 
         return True
 
@@ -442,10 +399,13 @@ class Robot:
 
 
 def run(conn: Connection) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s", force=True)
+    rx_log.setLevel(logging.DEBUG)
+
     robot = Robot(conn)
     robot.backend.start_monitor()
 
-    print("[robot] started")
+    log.debug("started")
 
     try:
         while True:
@@ -454,7 +414,7 @@ def run(conn: Connection) -> None:
                 break
 
     except EOFError:
-        print("[robot] pipe closed")
+        log.info("pipe closed")
 
     except KeyboardInterrupt:
         pass
@@ -462,4 +422,4 @@ def run(conn: Connection) -> None:
     finally:
         robot.disconnect()
         robot.backend.stop_monitor()
-        print("[robot] stopped")
+        log.debug("stopped")
