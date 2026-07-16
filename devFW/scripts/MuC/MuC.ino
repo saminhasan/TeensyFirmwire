@@ -38,6 +38,24 @@ struct Runtime {
 
 static volatile Runtime rt{PRE, 0};
 
+// Calibration sync: same "hold whoever's ahead" barrier SuC.ino runs across
+// its own 2 axes, run here across the 3 slaves instead. slaveCalPhase[]/
+// slaveCalPhaseKnown[] are what each slave last reported via CAL_STATUS;
+// slaveCalGateHeld[] is what we last told it via CAL_GATE (only resent on
+// change, not spammed).
+static bool calSyncActive = false;
+static CalPhase slaveCalPhase[NUM_SLAVES];
+static bool slaveCalPhaseKnown[NUM_SLAVES] = { false, false, false };
+static bool slaveCalGateHeld[NUM_SLAVES] = { false, false, false };
+
+// Playback sync: master is the sole clock authority for row index, broadcast
+// every control tick via PLAY_IDX. trajectoryRows is observed in passing
+// from STORE/VALIDATE traffic already being relayed - master never stores
+// the trajectory itself, just needs the row count for wraparound.
+static bool playbackActive = false;
+static uint32_t masterPlayIdx = 0;
+static uint32_t trajectoryRows = 0;
+
 USBHost myusb;
 USBHub hub1(myusb);
 USBSerial_BigBuffer slaveSerial1(myusb, 1);
@@ -74,6 +92,9 @@ void broadcastPacketToSlaves(const uint8_t *packet);
 void updateSlavePresence();
 void processRx();
 void processSlaveRx();
+void sendCalGate(uint8_t source, bool hold);
+void updateCalibrationBarrier();
+void broadcastPlayIdx();
 
 HexlinkSerialRx hostRx(SOURCE_HOST, rxStorage, RX_BUFFER_SIZE, dispatchPacket);
 HexlinkSerialRx slave1Rx(SOURCE_SLAVE1, slave1RxStorage, RX_BUFFER_SIZE, dispatchPacket);
@@ -185,6 +206,108 @@ void pre()
 
 void tickTask()
 {
+    if (!playbackActive || trajectoryRows == 0)
+        return;
+
+    broadcastPlayIdx();
+
+    masterPlayIdx++;
+    if (masterPlayIdx >= trajectoryRows)
+        masterPlayIdx = 0;
+}
+
+void broadcastPlayIdx()
+{
+    uint8_t payload[4];
+    encodeU32(payload, masterPlayIdx);
+
+    uint8_t packet[PACKET_LEN];
+    buildPacket64(packet, 0, MsgId::PLAY_IDX, payload, sizeof(payload));
+    broadcastPacketToSlaves(packet);
+}
+
+void sendCalGate(uint8_t source, bool hold)
+{
+    const uint8_t slaveIdx = source - SOURCE_SLAVE1;
+    if (slaveIdx >= NUM_SLAVES)
+        return;
+
+    slaveCalGateHeld[slaveIdx] = hold;
+
+    uint8_t payload[1] = { hold ? CAL_GATE_HOLD : CAL_GATE_PROCEED };
+    uint8_t packet[PACKET_LEN];
+    buildPacket64(packet, 0, MsgId::CAL_GATE, payload, sizeof(payload));
+    sendPacketToSlave(source, packet);
+}
+
+// Recomputes the barrier every time any slave's CAL_STATUS changes: find the
+// slowest known slave, hold anyone ahead of it, release anyone at/behind it.
+// Same algorithm SuC.ino runs over its own 2 axes, just over 3 slaves.
+void updateCalibrationBarrier()
+{
+    bool anyKnown = false;
+    CalPhase minPhase = CalPhase::DONE;
+
+    for (uint8_t i = 0; i < NUM_SLAVES; i++)
+    {
+        if (!slaveCalPhaseKnown[i])
+            continue;
+
+        if (!anyKnown || (uint8_t)slaveCalPhase[i] < (uint8_t)minPhase)
+        {
+            minPhase = slaveCalPhase[i];
+        }
+
+        anyKnown = true;
+    }
+
+    if (!anyKnown)
+        return;
+
+    if (minPhase == CalPhase::FAILED)
+    {
+        for (uint8_t i = 0; i < NUM_SLAVES; i++)
+        {
+            sendCalGate(SOURCE_SLAVE1 + i, true);
+        }
+
+        calSyncActive = false;
+        logError(0, "calibration failed on at least one slave - holding all");
+        return;
+    }
+
+    for (uint8_t i = 0; i < NUM_SLAVES; i++)
+    {
+        if (!slaveCalPhaseKnown[i])
+            continue;
+
+        const bool shouldHold = (uint8_t)slaveCalPhase[i] > (uint8_t)minPhase;
+
+        if (shouldHold != slaveCalGateHeld[i])
+        {
+            sendCalGate(SOURCE_SLAVE1 + i, shouldHold);
+        }
+    }
+
+    if (calSyncActive && minPhase == CalPhase::DONE)
+    {
+        bool allDone = true;
+
+        for (uint8_t i = 0; i < NUM_SLAVES; i++)
+        {
+            if (!slaveCalPhaseKnown[i] || slaveCalPhase[i] != CalPhase::DONE)
+            {
+                allDone = false;
+                break;
+            }
+        }
+
+        if (allDone)
+        {
+            calSyncActive = false;
+            logInfo(0, "calibration complete on all %u slaves", (unsigned)NUM_SLAVES);
+        }
+    }
 }
 
 void post()
@@ -348,17 +471,53 @@ void handlePcPacket(const uint8_t *packet)
     {
     case MsgId::ENABLE:
     case MsgId::DISABLE:
-    case MsgId::CALIBRATE:
     case MsgId::PARK:
-    case MsgId::STAGE:
-    case MsgId::PLAY:
-    case MsgId::PAUSE:
-    case MsgId::STOP:
     case MsgId::ESTOP:
     case MsgId::RESET:
     case MsgId::JOG_UP:
     case MsgId::JOG_DOWN:
         logInfo(seq, "rx cmd %s", msgName(msg));
+        break;
+
+    case MsgId::CALIBRATE:
+        calSyncActive = true;
+
+        for (uint8_t i = 0; i < NUM_SLAVES; i++)
+        {
+            slaveCalPhaseKnown[i] = false;
+            slaveCalGateHeld[i] = false;
+        }
+
+        logInfo(seq, "rx cmd %s starting sync across %u slaves", msgName(msg), (unsigned)NUM_SLAVES);
+        break;
+
+    case MsgId::STAGE:
+        masterPlayIdx = 0;
+        logInfo(seq, "rx cmd %s idx reset", msgName(msg));
+        break;
+
+    case MsgId::PLAY:
+        if (trajectoryRows == 0)
+        {
+            playbackActive = false;
+            logError(seq, "rx cmd %s refused - no trajectory observed", msgName(msg));
+        }
+        else
+        {
+            playbackActive = true;
+            logInfo(seq, "rx cmd %s idx=%lu trajectoryRows=%lu", msgName(msg), (unsigned long)masterPlayIdx, (unsigned long)trajectoryRows);
+        }
+        break;
+
+    case MsgId::PAUSE:
+        playbackActive = false;
+        logInfo(seq, "rx cmd %s idx=%lu", msgName(msg), (unsigned long)masterPlayIdx);
+        break;
+
+    case MsgId::STOP:
+        playbackActive = false;
+        masterPlayIdx = 0;
+        logInfo(seq, "rx cmd %s idx reset", msgName(msg));
         break;
 
     case MsgId::STORE:
@@ -367,6 +526,17 @@ void handlePcPacket(const uint8_t *packet)
         const float theta0 = decodeF32(payload + 4);
         const float theta5 = decodeF32(payload + 24);
         const float omega0 = decodeF32(payload + 28);
+
+        if (row == 0)
+        {
+            trajectoryRows = 0;
+            playbackActive = false; // fresh upload invalidates in-flight playback, same as SuC.ino
+        }
+
+        if (row + 1 > trajectoryRows)
+        {
+            trajectoryRows = row + 1;
+        }
 
         logDebug(
             seq,
@@ -474,6 +644,40 @@ void handleSlavePacket(uint8_t source, const uint8_t *packet)
             (unsigned long)decodeU32(payload + 12)
         );
         break;
+
+    case MsgId::CAL_STATUS:
+    {
+        const uint8_t slaveIdx = source - SOURCE_SLAVE1;
+
+        if (slaveIdx < NUM_SLAVES)
+        {
+            slaveCalPhase[slaveIdx] = (CalPhase)decodeU8(payload);
+            slaveCalPhaseKnown[slaveIdx] = true;
+            logDebug(seq, "rx source=%u cal_status phase=%u", (unsigned)source, (unsigned)slaveCalPhase[slaveIdx]);
+            updateCalibrationBarrier();
+        }
+
+        // The raw packet doesn't say which slave sent it - rebuild with the
+        // source prefixed before forwarding to the PC (see CAL_STATUS_PC_PAYLOAD_LEN).
+        uint8_t outPayload[CAL_STATUS_PC_PAYLOAD_LEN] = { source, decodeU8(payload) };
+        uint8_t outPacket[PACKET_LEN];
+        buildPacket64(outPacket, seq, MsgId::CAL_STATUS, outPayload, sizeof(outPayload));
+        Serial.write(outPacket, PACKET_LEN);
+        return;
+    }
+
+    case MsgId::STATUS:
+    {
+        // Same reason as CAL_STATUS above - prefix with source slave.
+        uint8_t outPayload[STATUS_PC_PAYLOAD_LEN];
+        outPayload[0] = source;
+        memcpy(outPayload + 1, payload, STATUS_PAYLOAD_LEN);
+
+        uint8_t outPacket[PACKET_LEN];
+        buildPacket64(outPacket, seq, MsgId::STATUS, outPayload, sizeof(outPayload));
+        Serial.write(outPacket, PACKET_LEN);
+        return;
+    }
 
     default:
         logWarning(seq, "rx source=%u unknown msgid=0x%02X", (unsigned)source, packet[MSGID_IDX]);

@@ -121,11 +121,44 @@ class MsgId(IntEnum):
     STORE = 0x60
     VALIDATE = 0x61
 
+    # Master/slave orchestration (Stewart-platform integration). The PC never
+    # sends or needs to send these - CAL_STATUS/STATUS arrive from a slave
+    # (relayed through the master) as telemetry; CAL_GATE/PLAY_IDX are
+    # master -> slave only and just pass through here for visibility/testing.
+    CAL_STATUS = 0x62
+    CAL_GATE = 0x63
+    PLAY_IDX = 0x64
+    STATUS = 0x65
+
     LOG_DEBUG = 0x80
     LOG_INFO = 0x81
     LOG_WARNING = 0x82
     LOG_ERROR = 0x83
     LOG_CRITICAL = 0x84
+
+
+class CalPhase(IntEnum):
+    """Mirrors CalPhase in the shared Hexlink Arduino library (hexlink.h)."""
+    IDLE = 0
+    SEEK_ENTER = 1
+    SEEK_EXIT_FAR = 2
+    SEEK_ENTER_BACK = 3
+    SEEK_EXIT_NEAR = 4
+    DONE = 5
+    FAILED = 6
+
+
+CAL_GATE_HOLD = 0
+CAL_GATE_PROCEED = 1
+
+# STATUS payload layout - mirrors STATUS_FLAG_* / the byte layout in hexlink.h.
+STATUS_FLAG_AXIS_L_ENABLED = 1 << 0
+STATUS_FLAG_AXIS_R_ENABLED = 1 << 1
+STATUS_FLAG_AXIS_L_CALIBRATED = 1 << 2
+STATUS_FLAG_AXIS_R_CALIBRATED = 1 << 3
+STATUS_FLAG_AXIS_L_FAULT = 1 << 4
+STATUS_FLAG_AXIS_R_FAULT = 1 << 5
+STATUS_FLAG_ESTOP = 1 << 6
 
 
 LOG_MSG_LEVELS = {
@@ -414,6 +447,63 @@ def validate(seq: int, length: int, crc32_values: Sequence[int]) -> bytes:
     return packet(seq, MsgId.VALIDATE, u32(length) + b"".join(u32(value & 0xFFFFFFFF) for value in values))
 
 
+# master/slave orchestration packets - the PC only ever decodes these (for
+# telemetry display / test harnesses), it never has a reason to send them.
+#
+# CAL_STATUS/STATUS as the PC actually receives them: the master prepends
+# the source slave number (1-3) before relaying, since the raw packet a
+# slave builds carries no notion of which of the 3 slaves sent it (see
+# CAL_STATUS_PC_PAYLOAD_LEN/STATUS_PC_PAYLOAD_LEN in hexlink.h). The builders
+# below model that master-forwarded shape, for test harnesses.
+
+def cal_status(seq: int, slave: int, phase: CalPhase | int) -> bytes:
+    return packet(seq, MsgId.CAL_STATUS, u8(slave) + u8(int(phase)))
+
+def cal_gate(seq: int, hold: bool) -> bytes:
+    return packet(seq, MsgId.CAL_GATE, u8(CAL_GATE_HOLD if hold else CAL_GATE_PROCEED))
+
+def play_idx(seq: int, row: int) -> bytes:
+    return packet(seq, MsgId.PLAY_IDX, u32(row))
+
+def status(seq: int, slave: int, flags: int, theta_l_deg: float, theta_r_deg: float) -> bytes:
+    return packet(seq, MsgId.STATUS, u8(slave) + u8(flags) + f32(theta_l_deg) + f32(theta_r_deg))
+
+
+def decode_cal_status(payload: bytes | bytearray | memoryview) -> dict[str, Any] | None:
+    data = bytes(payload)
+    if len(data) < 2:
+        return None
+
+    try:
+        phase = CalPhase(data[1])
+    except ValueError:
+        return None
+
+    return {"slave": data[0], "phase": phase}
+
+def decode_status(payload: bytes | bytearray | memoryview) -> dict[str, Any] | None:
+    from struct import unpack
+
+    data = bytes(payload)
+    if len(data) < 10:
+        return None
+
+    flags = data[1]
+    theta_l, theta_r = unpack("<ff", data[2:10])
+
+    return {
+        "slave": data[0],
+        "axis_l_enabled": bool(flags & STATUS_FLAG_AXIS_L_ENABLED),
+        "axis_r_enabled": bool(flags & STATUS_FLAG_AXIS_R_ENABLED),
+        "axis_l_calibrated": bool(flags & STATUS_FLAG_AXIS_L_CALIBRATED),
+        "axis_r_calibrated": bool(flags & STATUS_FLAG_AXIS_R_CALIBRATED),
+        "axis_l_fault": bool(flags & STATUS_FLAG_AXIS_L_FAULT),
+        "axis_r_fault": bool(flags & STATUS_FLAG_AXIS_R_FAULT),
+        "estop": bool(flags & STATUS_FLAG_ESTOP),
+        "theta_l_deg": theta_l,
+        "theta_r_deg": theta_r,
+    }
+
 
 if __name__ == "__main__":
     from math import isclose
@@ -525,6 +615,40 @@ if __name__ == "__main__":
     length, crc0, crc1, crc2 = unpack("<IIII", p[PAYLOAD_IDX:PAYLOAD_IDX + 16])
     assert length == 1000
     assert [crc0, crc1, crc2] == [0x12345678, 0x23456789, 0x3456789A]
+
+    # ----- master/slave orchestration (Stewart-platform integration) -----
+
+    p = cal_status(60, 2, CalPhase.SEEK_EXIT_FAR)
+    check(p, 60, MsgId.CAL_STATUS, u8(2) + u8(int(CalPhase.SEEK_EXIT_FAR)))
+    decoded = decode_cal_status(p[PAYLOAD_IDX:PAYLOAD_IDX + 2])
+    assert decoded == {"slave": 2, "phase": CalPhase.SEEK_EXIT_FAR}
+
+    p = cal_gate(61, True)
+    check(p, 61, MsgId.CAL_GATE, u8(CAL_GATE_HOLD))
+
+    p = cal_gate(62, False)
+    check(p, 62, MsgId.CAL_GATE, u8(CAL_GATE_PROCEED))
+
+    p = play_idx(63, 4242)
+    check(p, 63, MsgId.PLAY_IDX, u32(4242))
+    assert unpack("<I", p[PAYLOAD_IDX:PAYLOAD_IDX + 4])[0] == 4242
+
+    flags = STATUS_FLAG_AXIS_L_ENABLED | STATUS_FLAG_AXIS_R_CALIBRATED | STATUS_FLAG_ESTOP
+    p = status(64, 3, flags, 12.5, -7.25)
+    check(p, 64, MsgId.STATUS, u8(3) + u8(flags) + f32(12.5) + f32(-7.25))
+    decoded = decode_status(p[PAYLOAD_IDX:PAYLOAD_IDX + 10])
+    assert decoded is not None
+    assert decoded["slave"] == 3
+    assert decoded["axis_l_enabled"] is True
+    assert decoded["axis_r_enabled"] is False
+    assert decoded["axis_r_calibrated"] is True
+    assert decoded["axis_l_calibrated"] is False
+    assert decoded["estop"] is True
+    assert isclose(decoded["theta_l_deg"], 12.5, rel_tol=1e-6)
+    assert isclose(decoded["theta_r_deg"], -7.25, rel_tol=1e-6)
+
+    assert decode_cal_status(b"") is None
+    assert decode_status(b"\x00") is None
 
 
 

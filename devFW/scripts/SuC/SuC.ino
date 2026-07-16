@@ -6,7 +6,7 @@
 #include "motorAxis.h"
 
 #ifndef DEV_ID
-#define DEV_ID 1
+#define DEV_ID 3
 #endif
 
 static_assert(DEV_ID >= 1 && DEV_ID <= 3, "DEV_ID must be 1, 2, or 3");
@@ -44,10 +44,10 @@ struct Runtime {
 struct Params {
     float jogStep = 0.0f;
     float theta = 0.0f;
-    float kp = 10.0f;
+    float kp = 100.0f;
     float kd = 1.0f;
-    float kv = 0.0f;
-    float fc = 50.0f;
+    float kv = 1.0f;
+    float fc = 100.0f;
     float playhead = 0.0f;
     uint8_t controller = 1;
     uint8_t calibrationLevel = 0;
@@ -82,6 +82,11 @@ static uint32_t lastShaftAngleRetryMs = 0;
 
 static bool calibrationActive = false;
 
+// Set by the master via CAL_GATE, so it can hold this slave's calibration at
+// its current phase until the other 2 slaves catch up - same "hold the
+// leader" idea as the intra-slave L/R barrier below, one level up.
+static bool calGateHeld = false;
+
 static bool playbackActive = false;
 static uint32_t playheadIndex = 0;
 
@@ -90,6 +95,21 @@ static uint32_t playheadIndex = 0;
 static bool estopActive = false;
 
 static constexpr float PARK_THETA_DEG = -60.0f;
+
+static constexpr uint32_t STATUS_INTERVAL_MS = 100;
+static uint32_t lastStatusMs = 0;
+
+// CAL_STATUS/STATUS are unsolicited (not a response to any particular
+// incoming packet), so unlike every other outgoing packet here they can't
+// echo a request's seq - they need their own free-running counter. Sharing
+// one counter between them is fine, master's gap-tracker just wants forward
+// progress on this slave's stream, not per-message-type continuity.
+static uint8_t telemetrySeq = 0;
+
+// Locked the first time this boot successfully ENABLEs - controller mode
+// must stay coherent for the whole session, no switching control interface
+// mid-operation. Only a reboot clears this.
+static bool controllerLocked = false;
 
 uint8_t serialRxStorage[SERIAL_RX_BUFFER_SIZE];
 
@@ -104,6 +124,9 @@ void tickTask();
 void calibrationTick();
 void playbackTick();
 void applyBodyTheta(float thetaDeg);
+void reportCalStatus(MotorAxis::CalPhase phase);
+void sendStatus();
+void maybeSendStatus();
 void post();
 void handleFault();
 void dispatchPacket(uint8_t source, const uint8_t *packet);
@@ -200,7 +223,10 @@ void loop()
     if (rt.phase == PRE && inWindow())
         updateIdleTasks();
     else if (rt.phase == FAULT)
+    {
         updateSerialTasks();
+        maybeSendStatus();
+    }
 }
 
 void onTick()
@@ -278,6 +304,8 @@ void updateIdleTasks()
                 axisR.getShaftAngle();
         }
     }
+
+    maybeSendStatus();
 }
 
 void updateSerialTasks()
@@ -302,8 +330,8 @@ void tickTask()
         playbackTick();
     }
 
-    axisL.tick();
-    axisR.tick();
+    axisL.tick(params.controller, params.kp, params.kd, params.kv, params.fc);
+    axisR.tick(params.controller, params.kp, params.kd, params.kv, params.fc);
 }
 
 // One row per control tick, no interpolation - matches how the trajectory
@@ -314,8 +342,8 @@ void playbackTick()
 {
     const TrajectorySample &row = trajectory[playheadIndex];
 
-    axisL.setPositionTarget(axisL.bodyToMotorFrame(row.theta[0]));
-    axisR.setPositionTarget(axisR.bodyToMotorFrame(row.theta[1]));
+    axisL.setPositionTarget(axisL.bodyToMotorFrame(row.theta[0]), axisL.bodyToMotorRate(row.omega[0]));
+    axisR.setPositionTarget(axisR.bodyToMotorFrame(row.theta[1]), axisR.bodyToMotorRate(row.omega[1]));
 
     playheadIndex++;
     if (playheadIndex >= trajectoryRows)
@@ -332,9 +360,66 @@ void applyBodyTheta(float thetaDeg)
 {
     params.theta = thetaDeg;
     const float thetaRad = thetaDeg * DEG_TO_RAD_F;
-    axisL.setPositionTarget(axisL.bodyToMotorFrame(thetaRad));
-    axisR.setPositionTarget(axisR.bodyToMotorFrame(thetaRad));
+    axisL.setPositionTarget(axisL.bodyToMotorFrame(thetaRad), 0.0f);
+    axisR.setPositionTarget(axisR.bodyToMotorFrame(thetaRad), 0.0f);
     params.setMask |= paramMask(ParamId::THETA);
+}
+
+// Tells the master this slave's combined calibration progress (the slower
+// of its own L/R axes, same value used for the intra-slave barrier below).
+// Sent only on change, not every tick - master uses this across all 3
+// slaves the same way this file uses minPhase across its own 2 axes.
+void reportCalStatus(MotorAxis::CalPhase phase)
+{
+    static MotorAxis::CalPhase lastReported = (MotorAxis::CalPhase)0xFF;
+
+    if (phase == lastReported)
+        return;
+
+    lastReported = phase;
+
+    uint8_t payload[1] = { (uint8_t)phase };
+    uint8_t packet[PACKET_LEN];
+    buildPacket64(packet, telemetrySeq++, MsgId::CAL_STATUS, payload, sizeof(payload));
+    Serial.write(packet, PACKET_LEN);
+}
+
+// Periodic health/telemetry for the master (and, via its default forwarding,
+// the PC) - actual measured position (not just the commanded target), so it
+// reflects reality even mid-fault.
+void sendStatus()
+{
+    uint8_t flags = 0;
+    if (axisL.enabled) flags |= STATUS_FLAG_AXIS_L_ENABLED;
+    if (axisR.enabled) flags |= STATUS_FLAG_AXIS_R_ENABLED;
+    if (axisL.calibrated) flags |= STATUS_FLAG_AXIS_L_CALIBRATED;
+    if (axisR.calibrated) flags |= STATUS_FLAG_AXIS_R_CALIBRATED;
+    if (axisL.faultKnown && axisL.fault != 0) flags |= STATUS_FLAG_AXIS_L_FAULT;
+    if (axisR.faultKnown && axisR.fault != 0) flags |= STATUS_FLAG_AXIS_R_FAULT;
+    if (estopActive) flags |= STATUS_FLAG_ESTOP;
+
+    const float thetaLDeg = axisL.motorToBodyFrame(axisL.positionRad) / DEG_TO_RAD_F;
+    const float thetaRDeg = axisR.motorToBodyFrame(axisR.positionRad) / DEG_TO_RAD_F;
+
+    uint8_t payload[STATUS_PAYLOAD_LEN];
+    payload[0] = flags;
+    memcpy(payload + 1, &thetaLDeg, sizeof(float));
+    memcpy(payload + 5, &thetaRDeg, sizeof(float));
+
+    uint8_t packet[PACKET_LEN];
+    buildPacket64(packet, telemetrySeq++, MsgId::STATUS, payload, STATUS_PAYLOAD_LEN);
+    Serial.write(packet, PACKET_LEN);
+}
+
+void maybeSendStatus()
+{
+    const uint32_t now = millis();
+
+    if (now - lastStatusMs < STATUS_INTERVAL_MS)
+        return;
+
+    lastStatusMs = now;
+    sendStatus();
 }
 
 // Barrier-syncs axisL/axisR through MotorAxis::CalPhase: whichever axis
@@ -367,6 +452,16 @@ void calibrationTick()
     }
 
     const CalPhase minPhase = (uint8_t)lPhase < (uint8_t)rPhase ? lPhase : rPhase;
+    reportCalStatus(minPhase);
+
+    // Master says wait - hold both regardless of internal L/R phase, don't
+    // even let the lagging axis step, until CAL_GATE says otherwise.
+    if (calGateHeld)
+    {
+        axisL.hold();
+        axisR.hold();
+        return;
+    }
 
     if (lPhase == minPhase)
         axisL.calibrateStep();
@@ -443,6 +538,12 @@ void handlePacket(const uint8_t *packet)
             return;
         }
 
+        if (param == ParamId::CONTROLLER && controllerLocked)
+        {
+            logWarning(seq, "dev=%u rx set %s refused - locked for this session", (unsigned)DEVICE_ID, paramName(param));
+            return;
+        }
+
         cacheParam(param, payload);
 
         if (paramIsU8(param))
@@ -472,7 +573,8 @@ void handlePacket(const uint8_t *packet)
 
         if (lOk && rOk)
         {
-            logInfo(seq, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
+            controllerLocked = true;
+            logInfo(seq, "dev=%u rx cmd %s controller=%u locked", (unsigned)DEVICE_ID, msgName(msg), (unsigned)params.controller);
         }
         else
         {
@@ -510,7 +612,28 @@ void handlePacket(const uint8_t *packet)
         axisL.startCalibration();
         axisR.startCalibration();
         calibrationActive = true;
+        calGateHeld = false;
         logInfo(seq, "dev=%u rx cmd %s starting", (unsigned)DEVICE_ID, msgName(msg));
+        break;
+
+    case MsgId::CAL_GATE:
+    {
+        const bool held = decodeU8(payload) == CAL_GATE_HOLD;
+
+        if (held != calGateHeld)
+        {
+            calGateHeld = held;
+            logInfo(seq, "dev=%u rx cmd %s %s", (unsigned)DEVICE_ID, msgName(msg), held ? "hold" : "proceed");
+        }
+        break;
+    }
+
+    case MsgId::PLAY_IDX:
+        // Every control tick during playback - deliberately not logged.
+        if (playbackActive && trajectoryRows > 0)
+        {
+            playheadIndex = decodeU32(payload) % trajectoryRows;
+        }
         break;
 
     case MsgId::PLAY:
@@ -544,6 +667,12 @@ void handlePacket(const uint8_t *packet)
         break;
 
     case MsgId::PARK:
+        if (!axisL.enabled || !axisR.enabled)
+        {
+            logError(seq, "dev=%u rx cmd %s refused - axes not enabled", (unsigned)DEVICE_ID, msgName(msg));
+            break;
+        }
+
         if (calibrationActive || playbackActive)
         {
             logError(seq, "dev=%u rx cmd %s refused - calibration/playback active", (unsigned)DEVICE_ID, msgName(msg));
@@ -555,6 +684,12 @@ void handlePacket(const uint8_t *packet)
         break;
 
     case MsgId::STAGE:
+        if (!axisL.enabled || !axisR.enabled)
+        {
+            logError(seq, "dev=%u rx cmd %s refused - axes not enabled", (unsigned)DEVICE_ID, msgName(msg));
+            break;
+        }
+
         if (trajectoryRows == 0)
         {
             logError(seq, "dev=%u rx cmd %s refused - no trajectory stored", (unsigned)DEVICE_ID, msgName(msg));
@@ -568,8 +703,8 @@ void handlePacket(const uint8_t *packet)
         }
 
         playheadIndex = 0;
-        axisL.setPositionTarget(axisL.bodyToMotorFrame(trajectory[0].theta[0]));
-        axisR.setPositionTarget(axisR.bodyToMotorFrame(trajectory[0].theta[1]));
+        axisL.setPositionTarget(axisL.bodyToMotorFrame(trajectory[0].theta[0]), 0.0f);
+        axisR.setPositionTarget(axisR.bodyToMotorFrame(trajectory[0].theta[1]), 0.0f);
         params.playhead = 0.0f;
         params.setMask |= paramMask(ParamId::PLAYHEAD);
         logInfo(seq, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));

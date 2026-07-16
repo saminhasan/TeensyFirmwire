@@ -6,6 +6,8 @@
 #include <math.h>
 #include <string.h>
 
+#include "hexlink.h"
+
 
 // Fixed driver protocol
 constexpr uint32_t MOTOR_CAN_ID  = 0x01;
@@ -80,6 +82,15 @@ public:
     volatile float positionTargetInMotorFrame = 0;
     volatile bool positionTargetKnown = false;
 
+    // Feedforward velocity target (motor frame) for controller mode 3.
+    // Zero for anything that isn't trajectory playback (static holds have
+    // no reference motion).
+    volatile float velocityTargetInMotorFrame = 0;
+
+    // Filtered velocity estimate (from positionRad) used by controller
+    // modes 2/3 - see updateVelocityEstimate().
+    volatile float velocityEstRadS = 0;
+
 
     // Last received response
     volatile uint8_t lastCommand = 0;
@@ -153,6 +164,13 @@ public:
         enabled = false;
         enabledKnown = false;
 
+        // Real position feedback goes stale while disabled (canControl()
+        // blocks the sends that would refresh it) - force the velocity
+        // filter to re-sync to whatever positionRad actually is the next
+        // time parseControlFeedback() lands, instead of computing a
+        // derivative against however long ago it was last fed.
+        velocityFilterSeeded = false;
+
         sendCommand(CMD_ENABLE);
         return true;
     }
@@ -201,10 +219,27 @@ public:
     // ------------------------------------------------------------------------
     // Control commands
     //
-    // Position control only. Once an axis is armed it should never receive
-    // CMD_TORQUE or CMD_SPEED - torque/velocity control is off limits, so
-    // those wrappers don't exist here at all (rather than exist unused and
-    // tempt something into calling them later).
+    // Controller modes, chosen by SuC.ino's params.controller (locked for the
+    // session once armed - see SuC.ino):
+    //   1     = position : CMD_POSITION passthrough, driver's own loop closes it.
+    //   2, 3  = PD(+FF)  : vcmd = Kv*velRef + Kp*(posRef - posAct) + Kd*(velRef - velAct),
+    //                      sent as CMD_SPEED. velRef is 0 for every manual
+    //                      command (SET_THETA/PARK/STAGE/post-calibration) -
+    //                      only trajectory playback ever sets it nonzero. So
+    //                      with velRef=0 this is already plain PD; modes 2
+    //                      and 3 were never actually different formulas, just
+    //                      whether velRef happened to be fed in - Kv=0 (or an
+    //                      idle velRef) gives you mode 2's behavior for free.
+    //                      One shared branch, no separate mode-2-only formula
+    //                      to drift out of sync with mode 3's.
+    // velAct comes from updateVelocityEstimate() (a filtered derivative of
+    // positionRad). Mode 1 never touches CMD_SPEED, modes 2/3 never touch
+    // CMD_POSITION - never mixed within a mode.
+    //
+    // Calibration (calibrateStep()/hold()) always calls setPosition() directly,
+    // completely bypassing tick()/controller mode - it stays position-only
+    // regardless of which mode is selected. Not negotiable, see the endstop
+    // incident this was born from.
     // ------------------------------------------------------------------------
 
     void setPosition(float rad, uint32_t durationMs = 0)
@@ -220,23 +255,95 @@ public:
     }
 
 
-    // Overwrites the held target (motor frame). Call every time a new user
-    // theta comes in - does not send anything by itself, tick() does.
-    void setPositionTarget(float rad)
+    void setSpeed(float rpm, uint32_t durationMs = 0)
+    {
+        if (!canControl())
+            return;
+
+        sendControl(
+            CMD_SPEED,
+            rpm,
+            durationMs
+        );
+    }
+
+
+    // Hard safety clamp - independent of any gain tuning upstream (Kp/Kd/Kv
+    // can be set arbitrarily by the host), this is the last line of defense
+    // against commanding a runaway velocity.
+    static constexpr float MAX_VELOCITY_RADS = 12.0f;
+
+    void setVelocity(float radPerSec, uint32_t durationMs = 0)
+    {
+        radPerSec = constrain(radPerSec, -MAX_VELOCITY_RADS, MAX_VELOCITY_RADS);
+        setSpeed(radPerSec * RADS_TO_RPM, durationMs);
+    }
+
+
+    // Overwrites the held position (and, for PD+FF's feedforward, velocity)
+    // target - motor frame, already dir/offset-corrected. Call every time a
+    // new user theta (or trajectory row) comes in; does not send anything by
+    // itself, tick() does. velRadS defaults to 0 - every manual command site
+    // passes it explicitly anyway (see cacheParam/applyBodyTheta/STAGE in
+    // SuC.ino) so it's never accidentally left holding a stale nonzero value
+    // from a previous trajectory row.
+    void setPositionTarget(float rad, float velRadS = 0.0f)
     {
         positionTargetInMotorFrame = rad;
+        velocityTargetInMotorFrame = velRadS;
         positionTargetKnown = true;
+    }
+
+
+    // Filtered derivative of positionRad, used as velAct by modes 2/3.
+    // Discrete low-pass filtered difference, cutoff in Hz; assumes it's
+    // called once per 1kHz control tick same as everything else here.
+    // Baseline is seeded from positionRad's first real sample in
+    // parseControlFeedback(), not here - see the comment there for why.
+    // Safe to call before that's happened: positionRad and
+    // filterPrevPositionRad share the same unfed default (0), so the delta
+    // is 0 either way, never a spike.
+    void updateVelocityEstimate(float cutoffHz)
+    {
+        const float yk = positionRad;
+        const float wf = 2.0f * PI_F * cutoffHz;
+        const float dt = 0.001f;
+
+        velocityEstRadS = ((yk - filterPrevPositionRad) * wf + filterPrevVelocityEstRadS) / (1.0f + wf * dt);
+        filterPrevPositionRad = yk;
+        filterPrevVelocityEstRadS = velocityEstRadS;
     }
 
 
     // Call once per control cycle from tickTask(). No-op until a target
     // exists (either bumpless-latched from shaft angle or user-set).
-    void tick()
+    // controllerMode: 1/2/3, see block comment above - 2 and 3 share one
+    // formula. Unrecognized values fall back to position mode (the safe
+    // default).
+    void tick(uint8_t controllerMode, float kp, float kd, float kv, float cutoffHz)
     {
         if (!positionTargetKnown)
             return;
 
-        setPosition(positionTargetInMotorFrame);
+        switch (controllerMode)
+        {
+        case 2:
+        case 3:
+        {
+            updateVelocityEstimate(cutoffHz);
+            const float velRef = velocityTargetInMotorFrame;
+            const float vcmd = kv * velRef
+                              + kp * (positionTargetInMotorFrame - positionRad)
+                              + kd * (velRef - velocityEstRadS);
+            setVelocity(vcmd);
+            break;
+        }
+
+        case 1:
+        default:
+            setPosition(positionTargetInMotorFrame);
+            break;
+        }
     }
 
 
@@ -291,16 +398,10 @@ public:
     // axis got there first until calPhase matches on both.
     // ------------------------------------------------------------------------
 
-    enum class CalPhase : uint8_t
-    {
-        IDLE,
-        SEEK_ENTER,
-        SEEK_EXIT_FAR,
-        SEEK_ENTER_BACK,
-        SEEK_EXIT_NEAR,
-        DONE,
-        FAILED,
-    };
+    // Defined in hexlink.h (shared with the master, which reports/gates on
+    // this via CAL_STATUS/CAL_GATE) - alias so every existing CalPhase::X
+    // reference in this file and in SuC.ino keeps working unchanged.
+    using CalPhase = ::CalPhase;
 
     volatile CalPhase calPhase = CalPhase::IDLE;
     volatile bool calibrated = false;
@@ -433,6 +534,13 @@ public:
     float bodyToMotorFrame(float bodyRad) const
     {
         return bodyRad * dir + calOffsetRad;
+    }
+
+    // Same mirroring for a rate (trajectory omega) - no offset term, a bias
+    // in position doesn't affect its derivative.
+    float bodyToMotorRate(float bodyRadPerSec) const
+    {
+        return bodyRadPerSec * dir;
     }
 
 
@@ -721,6 +829,11 @@ private:
     float calEdgeAngle[4] = {0, 0, 0, 0};
     uint8_t calEdgeCount = 0;
 
+    // updateVelocityEstimate() filter state.
+    bool velocityFilterSeeded = false;
+    float filterPrevPositionRad = 0;
+    float filterPrevVelocityEstRadS = 0;
+
     void captureEdge()
     {
         if (calEdgeCount < 4)
@@ -795,7 +908,21 @@ private:
         temperatureC = msg.buf[2];
 
         positionRad = (float(positionRaw) * 25.0f / 65535.0f - 12.5f);
- 
+
+        // First real sample since the last enable() becomes the velocity
+        // filter's baseline - see updateVelocityEstimate(). Seeding here
+        // (where real data actually lands) rather than inside tick()/
+        // updateVelocityEstimate() (which runs every control cycle whether
+        // or not real feedback exists yet) is what makes this reliable:
+        // tick() would otherwise "use up" the one-time seed on a stale
+        // positionRad before this axis is even armed.
+        if (!velocityFilterSeeded)
+        {
+            filterPrevPositionRad = positionRad;
+            filterPrevVelocityEstRadS = 0.0f;
+            velocityFilterSeeded = true;
+        }
+
         speedRadS = (float(speedRaw) * 130.0f / 4095.0f - 65.0f);
 
         speedRPM = speedRadS * RADS_TO_RPM;

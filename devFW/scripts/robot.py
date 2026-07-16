@@ -321,6 +321,15 @@ class Robot:
         if param_name is not None:
             decoded["param"] = param_name
             decoded["value"] = hxlk.decode_param_payload(param_name, payload)
+            return decoded
+
+        if msgid == hxlk.MsgId.CAL_STATUS:
+            decoded["cal_status"] = hxlk.decode_cal_status(payload)
+            return decoded
+
+        if msgid == hxlk.MsgId.STATUS:
+            decoded["status"] = hxlk.decode_status(payload)
+            return decoded
 
         return decoded
 

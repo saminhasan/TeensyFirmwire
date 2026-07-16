@@ -339,6 +339,36 @@ def main() -> int:
     harness.assert_state("upload emitted ok result", bool(upload_events and upload_events[-1].get("ok")))
     harness.assert_state("upload row count is 3", bool(upload_events and upload_events[-1].get("rows") == 3))
 
+    # Master/slave orchestration telemetry (Stewart-platform integration):
+    # these are never sent by the UI, they arrive unsolicited from the master
+    # relaying a slave's CAL_STATUS/STATUS - simulate that directly on the RX
+    # path rather than through harness.run_event (which models UI-triggered
+    # commands).
+    import hexlink as hxlk
+
+    print("\n[master] Simulated CAL_STATUS/STATUS telemetry relayed from a slave")
+    harness.backend.on_rx(hxlk.cal_status(70, 2, hxlk.CalPhase.SEEK_EXIT_FAR))
+    harness.backend.on_rx(hxlk.status(71, 3, hxlk.STATUS_FLAG_AXIS_L_ENABLED | hxlk.STATUS_FLAG_AXIS_R_CALIBRATED, 5.0, -2.5))
+
+    telemetry_events = [e["PACKET"] for e in conn.events[harness.event_cursor:] if "PACKET" in e]
+    harness.event_cursor = len(conn.events)
+
+    for packet in telemetry_events:
+        print(f"  [rx] seq={packet['seq']:03d} msg={packet['msg']}")
+
+    cal_status_packets = [p for p in telemetry_events if p.get("msg") == "CAL_STATUS"]
+    status_packets = [p for p in telemetry_events if p.get("msg") == "STATUS"]
+
+    harness.assert_state(
+        "cal_status decoded slave+phase",
+        bool(cal_status_packets) and cal_status_packets[0].get("cal_status") == {"slave": 2, "phase": hxlk.CalPhase.SEEK_EXIT_FAR},
+    )
+
+    status_decoded = status_packets[0].get("status") if status_packets else None
+    harness.assert_state("status decoded slave", status_decoded is not None and status_decoded["slave"] == 3)
+    harness.assert_state("status decoded flags", status_decoded is not None and status_decoded["axis_l_enabled"] and status_decoded["axis_r_calibrated"] and not status_decoded["axis_r_enabled"])
+    harness.assert_state("status decoded theta", status_decoded is not None and status_decoded["theta_l_deg"] == 5.0 and status_decoded["theta_r_deg"] == -2.5)
+
     harness.run_event("Disconnect button", {"event": "cmd", "value": "disconnect"}, expected_packets=0)
     harness.assert_state("backend disconnected", not harness.backend.is_connected)
 
