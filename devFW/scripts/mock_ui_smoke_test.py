@@ -34,6 +34,8 @@ def _install_mock_backend() -> type:
             self.portStr: str | None = None
             self.is_connected = False
             self.writes: list[bytes] = []
+            self.ack_seq = 0
+            self.last_store_row = -1
             self.on_rx = lambda data: None
             self.on_ports = lambda ports: None
             self.on_lost = lambda: None
@@ -62,6 +64,20 @@ def _install_mock_backend() -> type:
             self.writes.append(data)
             for packet in _make_log_packets(data[hxlk.SEQ_IDX], _describe_packet(data), _packet_log_level(data)):
                 self.on_rx(packet)
+
+            # Emulate the master's upload flow control: STORE_ACK per relayed
+            # row (real firmware acks every STORE_ACK_EVERY, but the PC-side
+            # window accepts any cadence) and a final flush on VALIDATE.
+            msgid = data[hxlk.MSGID_IDX]
+
+            if msgid == hxlk.MsgId.STORE:
+                self.last_store_row = int.from_bytes(data[hxlk.PAYLOAD_IDX:hxlk.PAYLOAD_IDX + 4], "little")
+                self.on_rx(hxlk.store_ack(self.ack_seq, self.last_store_row))
+                self.ack_seq = (self.ack_seq + 1) & 0xFF
+            elif msgid == hxlk.MsgId.VALIDATE and self.last_store_row >= 0:
+                self.on_rx(hxlk.store_ack(self.ack_seq, self.last_store_row))
+                self.ack_seq = (self.ack_seq + 1) & 0xFF
+
             return True
 
         def start_monitor(self) -> None:
@@ -141,6 +157,8 @@ def _describe_packet(packet: bytes) -> str:
         hxlk.MsgId.RESET,
         hxlk.MsgId.JOG_UP,
         hxlk.MsgId.JOG_DOWN,
+        hxlk.MsgId.REBOOT,
+        hxlk.MsgId.STATUS_REQ,
     }
 
     get_msgs = {
@@ -278,12 +296,20 @@ def _make_upload_file() -> str:
 
 
 def main() -> int:
+    import os
+    import tempfile as _tempfile
+
+    # No background status poll in the deterministic harness, and session
+    # logs go to a scratch dir instead of scripts/logs.
+    os.environ["HEXLINK_STATUS_POLL_S"] = "0"
+
     _install_mock_backend()
 
     from robot import Robot
 
     conn = MockConn()
     harness = SmokeHarness(Robot(conn), conn)
+    harness.robot.session.log_dir = Path(_tempfile.mkdtemp(prefix="hexlink_mock_logs_"))
 
     harness.run_event(
         "Port dropdown select",
@@ -292,7 +318,9 @@ def main() -> int:
     )
     harness.assert_state("port stripped to COM9", harness.robot.portStr == "COM9")
 
-    harness.run_event("Connect button", {"event": "cmd", "value": "connect"}, expected_packets=0)
+    # Connect now primes telemetry with one STATUS_REQ (firmware sends
+    # nothing unprompted anymore).
+    harness.run_event("Connect button", {"event": "cmd", "value": "connect"}, expected_packets=1)
     harness.assert_state("backend connected", harness.backend.is_connected)
 
     for command in (
@@ -308,6 +336,7 @@ def main() -> int:
         "reset",
         "jog_down",
         "jog_up",
+        "reboot",
     ):
         harness.run_event(f"{command.upper()} button", {"event": "cmd", "value": command}, expected_packets=1)
 
@@ -332,12 +361,16 @@ def main() -> int:
             expected_packets=1,
         )
 
+    # Windowed upload: STOP first (playback must not compete with STORE
+    # relays), then 3 STORE rows + VALIDATE, each row acked by the mock
+    # master via STORE_ACK.
     upload_path = _make_upload_file()
-    harness.run_event("Upload file", {"event": "upload", "value": upload_path}, expected_packets=4)
+    harness.run_event("Upload file", {"event": "upload", "value": upload_path}, expected_packets=5)
 
     upload_events = [event["UPLOAD"] for event in conn.events if "UPLOAD" in event]
     harness.assert_state("upload emitted ok result", bool(upload_events and upload_events[-1].get("ok")))
     harness.assert_state("upload row count is 3", bool(upload_events and upload_events[-1].get("rows") == 3))
+    harness.assert_state("upload fully acked", harness.robot._store_acked_row == 2)
 
     # Master/slave orchestration telemetry (Stewart-platform integration):
     # these are never sent by the UI, they arrive unsolicited from the master
@@ -348,7 +381,13 @@ def main() -> int:
 
     print("\n[master] Simulated CAL_STATUS/STATUS telemetry relayed from a slave")
     harness.backend.on_rx(hxlk.cal_status(70, 2, hxlk.CalPhase.SEEK_EXIT_FAR))
-    harness.backend.on_rx(hxlk.status(71, 3, hxlk.STATUS_FLAG_AXIS_L_ENABLED | hxlk.STATUS_FLAG_AXIS_R_CALIBRATED, 5.0, -2.5))
+    harness.backend.on_rx(
+        hxlk.status(71, 3, hxlk.STATUS_FLAG_AXIS_L_ENABLED | hxlk.STATUS_FLAG_AXIS_R_CALIBRATED, 5.0, -2.5, rx_packets=500, crc_errors=1, seq_gaps=0)
+    )
+    harness.backend.on_rx(
+        hxlk.link_stats(72, [(1000, 0, 0), (500, 1, 0), (480, 0, 2), (490, 0, 0)])
+    )
+    harness.backend.on_rx(hxlk.feedback(73, 1, 10.0, 9.5, -1.0, -10.0, -9.5, 1.0, playhead=42))
 
     telemetry_events = [e["PACKET"] for e in conn.events[harness.event_cursor:] if "PACKET" in e]
     harness.event_cursor = len(conn.events)
@@ -358,6 +397,7 @@ def main() -> int:
 
     cal_status_packets = [p for p in telemetry_events if p.get("msg") == "CAL_STATUS"]
     status_packets = [p for p in telemetry_events if p.get("msg") == "STATUS"]
+    link_stats_packets = [p for p in telemetry_events if p.get("msg") == "LINK_STATS"]
 
     harness.assert_state(
         "cal_status decoded slave+phase",
@@ -368,6 +408,39 @@ def main() -> int:
     harness.assert_state("status decoded slave", status_decoded is not None and status_decoded["slave"] == 3)
     harness.assert_state("status decoded flags", status_decoded is not None and status_decoded["axis_l_enabled"] and status_decoded["axis_r_calibrated"] and not status_decoded["axis_r_enabled"])
     harness.assert_state("status decoded theta", status_decoded is not None and status_decoded["theta_l_deg"] == 5.0 and status_decoded["theta_r_deg"] == -2.5)
+    harness.assert_state(
+        "status decoded link quality",
+        status_decoded is not None and status_decoded.get("rx_packets") == 500 and status_decoded.get("crc_errors") == 1 and status_decoded.get("seq_gaps") == 0,
+    )
+
+    link_stats_decoded = link_stats_packets[0].get("link_stats") if link_stats_packets else None
+    harness.assert_state(
+        "link_stats decoded all 4 links",
+        link_stats_decoded is not None
+        and link_stats_decoded["pc"] == {"rx_packets": 1000, "crc_errors": 0, "seq_gaps": 0}
+        and link_stats_decoded["slave1"] == {"rx_packets": 500, "crc_errors": 1, "seq_gaps": 0}
+        and link_stats_decoded["slave2"] == {"rx_packets": 480, "crc_errors": 0, "seq_gaps": 2}
+        and link_stats_decoded["slave3"] == {"rx_packets": 490, "crc_errors": 0, "seq_gaps": 0},
+    )
+
+    # FEEDBACK is recorded but deliberately never forwarded to the UI pipe -
+    # a 100Hz stream must not be able to back up behind a slow UI.
+    feedback_ui_events = [p for p in telemetry_events if p.get("msg") == "FEEDBACK"]
+    harness.assert_state("feedback suppressed from UI pipe", not feedback_ui_events)
+
+    feedback_decoded = harness.robot.decode_packet(
+        hxlk.feedback(73, 1, 10.0, 9.5, -1.0, -10.0, -9.5, 1.0, playhead=42)
+    ).get("feedback")
+    harness.assert_state(
+        "feedback decodes u/y/playhead",
+        feedback_decoded is not None
+        and feedback_decoded["slave"] == 1
+        and feedback_decoded["u_l"] == 10.0
+        and feedback_decoded["y_pos_l"] == 9.5
+        and feedback_decoded["y_vel_l"] == -1.0
+        and feedback_decoded["u_r"] == -10.0
+        and feedback_decoded["playhead"] == 42,
+    )
 
     harness.run_event("Disconnect button", {"event": "cmd", "value": "disconnect"}, expected_packets=0)
     harness.assert_state("backend disconnected", not harness.backend.is_connected)
@@ -375,7 +448,8 @@ def main() -> int:
     keep_running = harness.run_event("Window close", {"event": "cmd", "value": "exit"}, expected_packets=0)
     harness.assert_state("exit stops robot loop", keep_running is False)
 
-    expected_tx_count = 12 + 8 + 8 + 4
+    # 1 status_req on connect + 13 commands + 8 gets + 8 sets + upload (stop + 3 store + validate)
+    expected_tx_count = 1 + 13 + 8 + 8 + 5
     harness.assert_state("total TX packet count", len(harness.backend.writes) == expected_tx_count)
 
     if harness.failures:

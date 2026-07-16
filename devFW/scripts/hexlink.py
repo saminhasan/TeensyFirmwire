@@ -95,6 +95,8 @@ class MsgId(IntEnum):
     RESET = 0x0A
     JOG_UP = 0x0B
     JOG_DOWN = 0x0C
+    REBOOT = 0x0D
+    STATUS_REQ = 0x0E
 
     GET_JOG_STEP_SIZE = GET_PARAM_BASE + ParamId.JOG_STEP
     GET_THETA = GET_PARAM_BASE + ParamId.THETA
@@ -129,6 +131,9 @@ class MsgId(IntEnum):
     CAL_GATE = 0x63
     PLAY_IDX = 0x64
     STATUS = 0x65
+    LINK_STATS = 0x66
+    FEEDBACK = 0x67
+    STORE_ACK = 0x68
 
     LOG_DEBUG = 0x80
     LOG_INFO = 0x81
@@ -356,6 +361,8 @@ def estop(seq: int) -> bytes: return packet(seq, MsgId.ESTOP)
 def reset(seq: int) -> bytes: return packet(seq, MsgId.RESET)
 def jog_up(seq: int) -> bytes: return packet(seq, MsgId.JOG_UP)
 def jog_down(seq: int) -> bytes: return packet(seq, MsgId.JOG_DOWN)
+def reboot(seq: int) -> bytes: return packet(seq, MsgId.REBOOT)
+def status_req(seq: int) -> bytes: return packet(seq, MsgId.STATUS_REQ)
 def get_jog_step_size(seq: int) -> bytes: return get_param(seq, "jog_step")
 def get_theta(seq: int) -> bytes: return get_param(seq, "theta")
 def get_kp(seq: int) -> bytes: return get_param(seq, "Kp")
@@ -465,8 +472,88 @@ def cal_gate(seq: int, hold: bool) -> bytes:
 def play_idx(seq: int, row: int) -> bytes:
     return packet(seq, MsgId.PLAY_IDX, u32(row))
 
-def status(seq: int, slave: int, flags: int, theta_l_deg: float, theta_r_deg: float) -> bytes:
-    return packet(seq, MsgId.STATUS, u8(slave) + u8(flags) + f32(theta_l_deg) + f32(theta_r_deg))
+def status(
+    seq: int,
+    slave: int,
+    flags: int,
+    theta_l_deg: float,
+    theta_r_deg: float,
+    rx_packets: int = 0,
+    crc_errors: int = 0,
+    seq_gaps: int = 0,
+) -> bytes:
+    return packet(
+        seq,
+        MsgId.STATUS,
+        u8(slave) + u8(flags) + f32(theta_l_deg) + f32(theta_r_deg)
+        + u32(rx_packets) + u32(crc_errors) + u32(seq_gaps),
+    )
+
+def link_stats(seq: int, links: Sequence[tuple[int, int, int]]) -> bytes:
+    """links: 4 (rx_packets, crc_errors, seq_gaps) tuples, in order [PC, slave1, slave2, slave3]."""
+    if len(links) != 4:
+        raise ValueError(f"link_stats needs exactly 4 links, got {len(links)}")
+
+    payload = b"".join(u32(rx) + u32(crc) + u32(gaps) for rx, crc, gaps in links)
+    return packet(seq, MsgId.LINK_STATS, payload)
+
+
+# FEEDBACK as the PC receives it (master-forwarded, source-slave prefixed):
+# the one streamed message - controller input u and measured output y per
+# axis, body-frame degrees, plus the playhead row. Only flows while an axis
+# is enabled.
+
+def feedback(
+    seq: int,
+    slave: int,
+    u_l: float, y_pos_l: float, y_vel_l: float,
+    u_r: float, y_pos_r: float, y_vel_r: float,
+    playhead: int = 0,
+) -> bytes:
+    return packet(
+        seq,
+        MsgId.FEEDBACK,
+        u8(slave)
+        + f32(u_l) + f32(y_pos_l) + f32(y_vel_l)
+        + f32(u_r) + f32(y_pos_r) + f32(y_vel_r)
+        + u32(playhead),
+    )
+
+
+def decode_feedback(payload: bytes | bytearray | memoryview) -> dict[str, Any] | None:
+    from struct import unpack
+
+    data = bytes(payload)
+    if len(data) < 29:
+        return None
+
+    u_l, y_pos_l, y_vel_l, u_r, y_pos_r, y_vel_r = unpack("<6f", data[1:25])
+    playhead = int.from_bytes(data[25:29], "little")
+
+    return {
+        "slave": data[0],
+        "u_l": u_l, "y_pos_l": y_pos_l, "y_vel_l": y_vel_l,
+        "u_r": u_r, "y_pos_r": y_pos_r, "y_vel_r": y_vel_r,
+        "playhead": playhead,
+    }
+
+
+# Upload flow control - master acks the highest trajectory row relayed to
+# all 3 slaves; the PC keeps at most STORE_WINDOW rows unacknowledged and
+# resends from the last ack on timeout.
+STORE_ACK_EVERY = 16
+STORE_WINDOW = 32
+
+
+def store_ack(seq: int, row: int) -> bytes:
+    return packet(seq, MsgId.STORE_ACK, u32(row))
+
+
+def decode_store_ack(payload: bytes | bytearray | memoryview) -> int | None:
+    data = bytes(payload)
+    if len(data) < 4:
+        return None
+    return int.from_bytes(data[:4], "little")
 
 
 def decode_cal_status(payload: bytes | bytearray | memoryview) -> dict[str, Any] | None:
@@ -491,7 +578,7 @@ def decode_status(payload: bytes | bytearray | memoryview) -> dict[str, Any] | N
     flags = data[1]
     theta_l, theta_r = unpack("<ff", data[2:10])
 
-    return {
+    decoded = {
         "slave": data[0],
         "axis_l_enabled": bool(flags & STATUS_FLAG_AXIS_L_ENABLED),
         "axis_r_enabled": bool(flags & STATUS_FLAG_AXIS_R_ENABLED),
@@ -503,6 +590,31 @@ def decode_status(payload: bytes | bytearray | memoryview) -> dict[str, Any] | N
         "theta_l_deg": theta_l,
         "theta_r_deg": theta_r,
     }
+
+    if len(data) >= 22:
+        rx_packets, crc_errors, seq_gaps = unpack("<III", data[10:22])
+        decoded["rx_packets"] = rx_packets
+        decoded["crc_errors"] = crc_errors
+        decoded["seq_gaps"] = seq_gaps
+
+    return decoded
+
+
+def decode_link_stats(payload: bytes | bytearray | memoryview) -> dict[str, Any] | None:
+    from struct import unpack
+
+    data = bytes(payload)
+    if len(data) < 48:
+        return None
+
+    names = ("pc", "slave1", "slave2", "slave3")
+    links = {}
+
+    for i, name in enumerate(names):
+        rx_packets, crc_errors, seq_gaps = unpack("<III", data[i * 12:i * 12 + 12])
+        links[name] = {"rx_packets": rx_packets, "crc_errors": crc_errors, "seq_gaps": seq_gaps}
+
+    return links
 
 
 if __name__ == "__main__":
@@ -538,6 +650,8 @@ if __name__ == "__main__":
         (reset, MsgId.RESET),
         (jog_up, MsgId.JOG_UP),
         (jog_down, MsgId.JOG_DOWN),
+        (reboot, MsgId.REBOOT),
+        (status_req, MsgId.STATUS_REQ),
         (get_jog_step_size, MsgId.GET_JOG_STEP_SIZE),
         (get_theta, MsgId.GET_THETA),
         (get_kp, MsgId.GET_KP),
@@ -634,9 +748,12 @@ if __name__ == "__main__":
     assert unpack("<I", p[PAYLOAD_IDX:PAYLOAD_IDX + 4])[0] == 4242
 
     flags = STATUS_FLAG_AXIS_L_ENABLED | STATUS_FLAG_AXIS_R_CALIBRATED | STATUS_FLAG_ESTOP
-    p = status(64, 3, flags, 12.5, -7.25)
-    check(p, 64, MsgId.STATUS, u8(3) + u8(flags) + f32(12.5) + f32(-7.25))
-    decoded = decode_status(p[PAYLOAD_IDX:PAYLOAD_IDX + 10])
+    p = status(64, 3, flags, 12.5, -7.25, rx_packets=1000, crc_errors=2, seq_gaps=1)
+    check(
+        p, 64, MsgId.STATUS,
+        u8(3) + u8(flags) + f32(12.5) + f32(-7.25) + u32(1000) + u32(2) + u32(1),
+    )
+    decoded = decode_status(p[PAYLOAD_IDX:PAYLOAD_IDX + 22])
     assert decoded is not None
     assert decoded["slave"] == 3
     assert decoded["axis_l_enabled"] is True
@@ -646,9 +763,57 @@ if __name__ == "__main__":
     assert decoded["estop"] is True
     assert isclose(decoded["theta_l_deg"], 12.5, rel_tol=1e-6)
     assert isclose(decoded["theta_r_deg"], -7.25, rel_tol=1e-6)
+    assert decoded["rx_packets"] == 1000
+    assert decoded["crc_errors"] == 2
+    assert decoded["seq_gaps"] == 1
+
+    # decode_status still works on the old 10-byte payload (no link-quality fields)
+    decoded_short = decode_status(p[PAYLOAD_IDX:PAYLOAD_IDX + 10])
+    assert decoded_short is not None
+    assert "rx_packets" not in decoded_short
+
+    links = [(100, 0, 0), (200, 1, 0), (300, 0, 2), (400, 3, 1)]
+    p = link_stats(65, links)
+    expected_payload = b"".join(u32(rx) + u32(crc) + u32(gaps) for rx, crc, gaps in links)
+    check(p, 65, MsgId.LINK_STATS, expected_payload)
+    decoded = decode_link_stats(p[PAYLOAD_IDX:PAYLOAD_IDX + 48])
+    assert decoded is not None
+    assert decoded["pc"] == {"rx_packets": 100, "crc_errors": 0, "seq_gaps": 0}
+    assert decoded["slave1"] == {"rx_packets": 200, "crc_errors": 1, "seq_gaps": 0}
+    assert decoded["slave2"] == {"rx_packets": 300, "crc_errors": 0, "seq_gaps": 2}
+    assert decoded["slave3"] == {"rx_packets": 400, "crc_errors": 3, "seq_gaps": 1}
+
+    try:
+        link_stats(0, [(1, 2, 3)])
+        raise AssertionError("link_stats with != 4 links should fail")
+    except ValueError:
+        pass
+
+    p = feedback(66, 2, 1.5, 1.25, -0.5, -2.0, -1.75, 0.25, playhead=777)
+    check(
+        p, 66, MsgId.FEEDBACK,
+        u8(2) + f32(1.5) + f32(1.25) + f32(-0.5) + f32(-2.0) + f32(-1.75) + f32(0.25) + u32(777),
+    )
+    decoded = decode_feedback(p[PAYLOAD_IDX:PAYLOAD_IDX + 29])
+    assert decoded is not None
+    assert decoded["slave"] == 2
+    assert isclose(decoded["u_l"], 1.5, rel_tol=1e-6)
+    assert isclose(decoded["y_pos_l"], 1.25, rel_tol=1e-6)
+    assert isclose(decoded["y_vel_l"], -0.5, rel_tol=1e-6)
+    assert isclose(decoded["u_r"], -2.0, rel_tol=1e-6)
+    assert isclose(decoded["y_pos_r"], -1.75, rel_tol=1e-6)
+    assert isclose(decoded["y_vel_r"], 0.25, rel_tol=1e-6)
+    assert decoded["playhead"] == 777
+
+    p = store_ack(67, 8595)
+    check(p, 67, MsgId.STORE_ACK, u32(8595))
+    assert decode_store_ack(p[PAYLOAD_IDX:PAYLOAD_IDX + 4]) == 8595
 
     assert decode_cal_status(b"") is None
     assert decode_status(b"\x00") is None
+    assert decode_link_stats(b"\x00") is None
+    assert decode_feedback(b"\x00") is None
+    assert decode_store_ack(b"") is None
 
 
 

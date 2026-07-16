@@ -284,13 +284,37 @@ class App(ctk.CTk):
         for c in range(NCOLS):
             self.main.grid_columnconfigure(c, weight=1, uniform="main_cols")
 
-        for r, wt in enumerate([0, 2, 3, 0, 1]):
-            self.main.grid_rowconfigure(r, weight=wt)
+        self.main.grid_rowconfigure(0, weight=0)
+        self.main.grid_rowconfigure(1, weight=1)
 
+        # Connection stays global (needed regardless of tab); everything else
+        # splits into Operation (commands/motion) and Config (params/gains).
         self.create_connection_row()
-        self.create_command_section()
-        self.create_motion_section()
-        self.create_input_section()
+
+        self.tabs = self.add(
+            ctk.CTkTabview(self.main, corner_radius=8),
+            row=1,
+            column=0,
+            columnspan=NCOLS,
+            padx=6,
+            pady=6,
+            sticky="nsew",
+        )
+
+        op_tab = self.tabs.add("Operation")
+        config_tab = self.tabs.add("Config")
+
+        for c in range(NCOLS):
+            op_tab.grid_columnconfigure(c, weight=1, uniform="op_cols")
+            config_tab.grid_columnconfigure(c, weight=1, uniform="config_cols")
+
+        op_tab.grid_rowconfigure(0, weight=2)
+        op_tab.grid_rowconfigure(1, weight=3)
+        config_tab.grid_rowconfigure(0, weight=0)
+
+        self.create_command_section(op_tab)
+        self.create_motion_section(op_tab)
+        self.create_input_section(config_tab)
 
     def create_connection_row(self) -> None:
         self.port_list = self.add(
@@ -339,8 +363,8 @@ class App(ctk.CTk):
             sticky="nsew",
         )
 
-    def create_command_section(self) -> None:
-        cmd = self.section(self.main, 1, 0, NCOLS)
+    def create_command_section(self, parent) -> None:
+        cmd = self.section(parent, 0, 0, NCOLS)
 
         for c in range(4):
             cmd.grid_columnconfigure(c, weight=1, uniform="command_groups")
@@ -410,12 +434,12 @@ class App(ctk.CTk):
                 sticky="nsew",
             )
 
-    def create_motion_section(self) -> None:
-        motion = self.section(self.main, 2, 0, NCOLS)
+    def create_motion_section(self, parent) -> None:
+        motion = self.section(parent, 1, 0, NCOLS)
 
         for c in range(NCOLS):
             motion.grid_columnconfigure(c, weight=1, uniform="motion")
-        for r, wt in enumerate([0, 2, 4]):
+        for r, wt in enumerate([0, 2, 4, 2]):
             motion.grid_rowconfigure(r, weight=wt)
 
         self.player = self.add(
@@ -466,8 +490,24 @@ class App(ctk.CTk):
             sticky="nsew",
         )
 
-    def create_input_section(self) -> None:
-        panel = self.section(self.main, 4, 0, NCOLS)
+        self.reboot_button = self.add(
+            self.button(
+                motion,
+                "REBOOT",
+                lambda: self.do("reboot"),
+                fg_color="#8a5a00",
+                hover_color="#b37400",
+            ),
+            row=3,
+            column=0,
+            columnspan=8,
+            padx=12,
+            pady=(0, 12),
+            sticky="nsew",
+        )
+
+    def create_input_section(self, parent) -> None:
+        panel = self.section(parent, 0, 0, NCOLS)
 
         for c, wt in enumerate([0, 2, 0, 2, 2, 1, 1]):
             panel.grid_columnconfigure(c, weight=wt, uniform="inputs" if wt else None)

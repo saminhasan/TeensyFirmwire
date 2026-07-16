@@ -14,8 +14,18 @@ static constexpr uint8_t SOURCE_HOST = 255;
 static constexpr uint32_t SLAVE_SERIAL_BAUD = 1000000;
 
 static constexpr uint32_t TICK_US = 1000;
-static constexpr uint32_t TASK_START = 250;
+static constexpr uint32_t TASK_START = 150;
 static constexpr uint32_t TASK_END = TICK_US - TASK_START;
+
+// Upload flow control: next contiguous trajectory row expected from the PC.
+// Acks only advance through rows relayed to ALL 3 slaves in order, so an ack
+// never claims a row any slave might have missed - the PC resends unacked
+// rows on timeout (rows are idempotent, index travels in the payload).
+static uint32_t storeNextRow = 0;
+
+// Master scheduler-fault latch mirror of SuC's - lets RESET clear a master
+// fault instead of the master staying dead until power cycle.
+static bool faultLogged = false;
 
 constexpr size_t RX_BUFFER_SIZE = 1024; //static_assert((RX_BUFFER_SIZE & (RX_BUFFER_SIZE - 1)) == 0, "SerialBuffer size must be power-of-two");
 constexpr uint8_t RX_FRAMES_PER_LOOP = 1;
@@ -56,6 +66,14 @@ static bool playbackActive = false;
 static uint32_t masterPlayIdx = 0;
 static uint32_t trajectoryRows = 0;
 
+// Every packet master originates uses this - including PC commands it's
+// relaying to the slaves. Relayed packets get rebuilt (same msgid/payload,
+// new seq+CRC) rather than forwarded as raw PC bytes, otherwise PC's own
+// counter and master's own PLAY_IDX/CAL_GATE traffic would interleave on
+// each slave's incoming stream the exact same way STATUS did on the way up -
+// see the txSeq comment in SuC.ino for the full reasoning.
+static uint8_t txSeq = 0;
+
 USBHost myusb;
 USBHub hub1(myusb);
 USBSerial_BigBuffer slaveSerial1(myusb, 1);
@@ -88,13 +106,17 @@ void dispatchPacket(uint8_t source, const uint8_t *packet);
 void handlePcPacket(const uint8_t *packet);
 void handleSlavePacket(uint8_t source, const uint8_t *packet);
 bool sendPacketToSlave(uint8_t source, const uint8_t *packet);
-void broadcastPacketToSlaves(const uint8_t *packet);
+bool broadcastPacketToSlaves(const uint8_t *packet);
+bool relayToSlaves(MsgId msg, const uint8_t *payload);
+void sendStoreAck(uint32_t row);
+void trackStoreRelay(uint32_t row, bool relayed);
 void updateSlavePresence();
 void processRx();
 void processSlaveRx();
 void sendCalGate(uint8_t source, bool hold);
 void updateCalibrationBarrier();
 void broadcastPlayIdx();
+void sendLinkStats();
 
 HexlinkSerialRx hostRx(SOURCE_HOST, rxStorage, RX_BUFFER_SIZE, dispatchPacket);
 HexlinkSerialRx slave1Rx(SOURCE_SLAVE1, slave1RxStorage, RX_BUFFER_SIZE, dispatchPacket);
@@ -130,6 +152,14 @@ void loop()
 
     if (rt.phase == PRE && inWindow())
         updateIdleTasks();
+    else if (rt.phase == FAULT)
+    {
+        // A faulted master must stay reachable - keep servicing the PC and
+        // slave links so RESET (fault clear) and REBOOT can still arrive.
+        // Without this the master is dead until power cycle, and the PC's
+        // blocking write eventually times out mid-command.
+        updateIdleTasks();
+    }
 }
 
 void onTick()
@@ -194,6 +224,29 @@ void updateIdleTasks()
     processSlaveRx();
 }
 
+// Master's own view of all 4 links it terminates - a slave's clean transmit
+// can't see corruption that only shows up on the master's receive side, so
+// this rides alongside (not folded into) the per-slave STATUS telemetry.
+// Reply to STATUS_REQ only, never periodic - the PC decides when it wants
+// link diagnostics.
+void sendLinkStats()
+{
+    uint8_t payload[LINK_STATS_PAYLOAD_LEN];
+    HexlinkSerialRx *links[LINK_STATS_NUM_LINKS] = { &hostRx, &slave1Rx, &slave2Rx, &slave3Rx };
+
+    for (uint8_t i = 0; i < LINK_STATS_NUM_LINKS; i++)
+    {
+        uint8_t *out = payload + i * LINK_STATS_BYTES_PER_LINK;
+        encodeU32(out + 0, links[i]->rxPackets());
+        encodeU32(out + 4, links[i]->crcErrors());
+        encodeU32(out + 8, links[i]->seqGaps());
+    }
+
+    uint8_t packet[PACKET_LEN];
+    buildPacket64(packet, txSeq++, MsgId::LINK_STATS, payload, LINK_STATS_PAYLOAD_LEN);
+    Serial.write(packet, PACKET_LEN);
+}
+
 void updateUsbHostTasks()
 {
     myusb.Task();
@@ -222,7 +275,7 @@ void broadcastPlayIdx()
     encodeU32(payload, masterPlayIdx);
 
     uint8_t packet[PACKET_LEN];
-    buildPacket64(packet, 0, MsgId::PLAY_IDX, payload, sizeof(payload));
+    buildPacket64(packet, txSeq++, MsgId::PLAY_IDX, payload, sizeof(payload));
     broadcastPacketToSlaves(packet);
 }
 
@@ -236,7 +289,7 @@ void sendCalGate(uint8_t source, bool hold)
 
     uint8_t payload[1] = { hold ? CAL_GATE_HOLD : CAL_GATE_PROCEED };
     uint8_t packet[PACKET_LEN];
-    buildPacket64(packet, 0, MsgId::CAL_GATE, payload, sizeof(payload));
+    buildPacket64(packet, txSeq++, MsgId::CAL_GATE, payload, sizeof(payload));
     sendPacketToSlave(source, packet);
 }
 
@@ -272,7 +325,7 @@ void updateCalibrationBarrier()
         }
 
         calSyncActive = false;
-        logError(0, "calibration failed on at least one slave - holding all");
+        logError(txSeq++, "calibration failed on at least one slave - holding all");
         return;
     }
 
@@ -305,7 +358,7 @@ void updateCalibrationBarrier()
         if (allDone)
         {
             calSyncActive = false;
-            logInfo(0, "calibration complete on all %u slaves", (unsigned)NUM_SLAVES);
+            logInfo(txSeq++, "calibration complete on all %u slaves", (unsigned)NUM_SLAVES);
         }
     }
 }
@@ -316,14 +369,12 @@ void post()
 
 void handleFault()
 {
-    static bool logged = false;
-
-    if (logged)
+    if (faultLogged)
         return;
 
-    logged = true;
+    faultLogged = true;
     logCritical(
-        0,
+        txSeq++,
         "scheduler fault phase=%u tick=%lu since_us=%lu",
         (unsigned)rt.phase,
         (unsigned long)rt.tick,
@@ -385,68 +436,102 @@ void updateSlavePresence()
         }
 
         slaveWasActive[i] = active;
-        logInfo(0, "slave=%u %s", (unsigned)(i + 1), active ? "connected" : "disconnected");
+        logInfo(txSeq++, "slave=%u %s", (unsigned)(i + 1), active ? "connected" : "disconnected");
     }
 }
 
+// No logging on failure - a congested link must never be answered with more
+// packets (that feedback loop is what caused the 2026-07 scheduler fault).
+// Callers get the bool; disconnects are already evented by
+// updateSlavePresence(), and upload flow control turns a failed STORE relay
+// into a withheld ack instead of a warning.
 bool sendPacketToSlave(uint8_t source, const uint8_t *packet)
 {
     USBSerial_BigBuffer *serial = slaveSerialForSource(source);
 
-    if (serial == nullptr)
+    if (serial == nullptr || !*serial)
     {
-        return false;
-    }
-
-    if (!*serial)
-    {
-        logWarning(0, "slave=%u send failed: not connected", (unsigned)source);
         return false;
     }
 
     if (serial->availableForWrite() < (int)PACKET_LEN)
     {
-        logWarning(packet[SEQ_IDX], "slave=%u send failed: serial busy", (unsigned)source);
         return false;
     }
 
-    const size_t written = serial->write(packet, PACKET_LEN);
-
-    if (written != PACKET_LEN)
-    {
-        logWarning(packet[SEQ_IDX], "slave=%u send failed: wrote=%u", (unsigned)source, (unsigned)written);
-        return false;
-    }
-
-    return true;
+    return serial->write(packet, PACKET_LEN) == PACKET_LEN;
 }
 
-void broadcastPacketToSlaves(const uint8_t *packet)
+// True only if the packet reached all 3 slaves - a partial rig never counts
+// as delivered.
+bool broadcastPacketToSlaves(const uint8_t *packet)
 {
+    bool allOk = true;
+
     for (uint8_t source = SOURCE_SLAVE1; source <= SOURCE_SLAVE3; source++)
     {
-        USBSerial_BigBuffer *serial = slaveSerialForSource(source);
-
-        if (serial == nullptr || !*serial)
+        if (!sendPacketToSlave(source, packet))
         {
-            continue;
+            allOk = false;
         }
+    }
 
-        sendPacketToSlave(source, packet);
+    return allOk;
+}
+
+// Rebuilds a PC command with master's own txSeq before broadcasting - never
+// forwards the PC's raw packet bytes. See the txSeq comment above for why.
+bool relayToSlaves(MsgId msg, const uint8_t *payload)
+{
+    uint8_t outPacket[PACKET_LEN];
+    buildPacket64(outPacket, txSeq++, msg, payload, PAYLOAD_LEN);
+    return broadcastPacketToSlaves(outPacket);
+}
+
+void sendStoreAck(uint32_t row)
+{
+    uint8_t payload[4];
+    encodeU32(payload, row);
+
+    uint8_t packet[PACKET_LEN];
+    buildPacket64(packet, txSeq++, MsgId::STORE_ACK, payload, sizeof(payload));
+    Serial.write(packet, PACKET_LEN);
+}
+
+// Advances the contiguous-row watermark and acks the PC every
+// STORE_ACK_EVERY rows. A failed or out-of-order relay simply doesn't
+// advance - the PC's window stalls, times out, and resends from the last
+// acked row. No warning traffic either way.
+void trackStoreRelay(uint32_t row, bool relayed)
+{
+    if (row == 0)
+    {
+        storeNextRow = 0;
+    }
+
+    if (!relayed || row != storeNextRow)
+    {
+        return;
+    }
+
+    storeNextRow = row + 1;
+
+    if (row == 0 || storeNextRow % STORE_ACK_EVERY == 0)
+    {
+        sendStoreAck(row);
     }
 }
 
 void handlePcPacket(const uint8_t *packet)
 {
-    const uint8_t seq = packet[SEQ_IDX];
     const MsgId msg = (MsgId)packet[MSGID_IDX];
     const uint8_t *payload = packet + PAYLOAD_IDX;
     ParamId param;
 
     if (isGetParamMsg(msg))
     {
-        logInfo(seq, "rx get %s", paramName(msg));
-        broadcastPacketToSlaves(packet);
+        logInfo(txSeq++, "rx get %s", paramName(msg));
+        relayToSlaves(msg, payload);
         return;
     }
 
@@ -456,14 +541,14 @@ void handlePcPacket(const uint8_t *packet)
 
         if (paramIsU8(param))
         {
-            logInfo(seq, "rx set %s value=%u", paramName(param), (unsigned)decodeU8(payload));
+            logInfo(txSeq++, "rx set %s value=%u", paramName(param), (unsigned)decodeU8(payload));
         }
         else
         {
-            logInfo(seq, "rx set %s value=%.6f", paramName(param), (double)decodeF32(payload));
+            logInfo(txSeq++, "rx set %s value=%.6f", paramName(param), (double)decodeF32(payload));
         }
 
-        broadcastPacketToSlaves(packet);
+        relayToSlaves(msg, payload);
         return;
     }
 
@@ -473,11 +558,45 @@ void handlePcPacket(const uint8_t *packet)
     case MsgId::DISABLE:
     case MsgId::PARK:
     case MsgId::ESTOP:
-    case MsgId::RESET:
     case MsgId::JOG_UP:
     case MsgId::JOG_DOWN:
-        logInfo(seq, "rx cmd %s", msgName(msg));
+        logInfo(txSeq++, "rx cmd %s", msgName(msg));
         break;
+
+    case MsgId::RESET:
+        // Clears the master's own scheduler fault too (same as each slave
+        // does for itself) - otherwise a faulted master stays faulted forever
+        // while dutifully relaying RESET to everyone else.
+        if (rt.phase == FAULT)
+        {
+            faultLogged = false;
+            move(FAULT, AWAIT);
+            logInfo(txSeq++, "rx cmd %s master scheduler fault cleared", msgName(msg));
+        }
+        else
+        {
+            logInfo(txSeq++, "rx cmd %s", msgName(msg));
+        }
+        break;
+
+    case MsgId::STATUS_REQ:
+        // Master answers with its link view; the relay below makes each
+        // slave answer with its STATUS. Deliberately unlogged - this is the
+        // PC's periodic poll and must not generate log traffic.
+        sendLinkStats();
+        break;
+
+    case MsgId::REBOOT:
+        // Platform-wide reboot: broadcast to all 3 slaves first (they disable
+        // axes and reset themselves), then reboot the master too. No per-
+        // device addressing exists in this protocol, so REBOOT always applies
+        // to the whole rig, same as every other command.
+        logCritical(txSeq++, "rx cmd %s - broadcasting then rebooting master", msgName(msg));
+        relayToSlaves(msg, payload);
+        Serial.flush();
+        delay(20);
+        SCB_AIRCR = 0x05FA0004;
+        return;
 
     case MsgId::CALIBRATE:
         calSyncActive = true;
@@ -488,49 +607,49 @@ void handlePcPacket(const uint8_t *packet)
             slaveCalGateHeld[i] = false;
         }
 
-        logInfo(seq, "rx cmd %s starting sync across %u slaves", msgName(msg), (unsigned)NUM_SLAVES);
+        logInfo(txSeq++, "rx cmd %s starting sync across %u slaves", msgName(msg), (unsigned)NUM_SLAVES);
         break;
 
     case MsgId::STAGE:
         masterPlayIdx = 0;
-        logInfo(seq, "rx cmd %s idx reset", msgName(msg));
+        logInfo(txSeq++, "rx cmd %s idx reset", msgName(msg));
         break;
 
     case MsgId::PLAY:
         if (trajectoryRows == 0)
         {
             playbackActive = false;
-            logError(seq, "rx cmd %s refused - no trajectory observed", msgName(msg));
+            logError(txSeq++, "rx cmd %s refused - no trajectory observed", msgName(msg));
         }
         else
         {
             playbackActive = true;
-            logInfo(seq, "rx cmd %s idx=%lu trajectoryRows=%lu", msgName(msg), (unsigned long)masterPlayIdx, (unsigned long)trajectoryRows);
+            logInfo(txSeq++, "rx cmd %s idx=%lu trajectoryRows=%lu", msgName(msg), (unsigned long)masterPlayIdx, (unsigned long)trajectoryRows);
         }
         break;
 
     case MsgId::PAUSE:
         playbackActive = false;
-        logInfo(seq, "rx cmd %s idx=%lu", msgName(msg), (unsigned long)masterPlayIdx);
+        logInfo(txSeq++, "rx cmd %s idx=%lu", msgName(msg), (unsigned long)masterPlayIdx);
         break;
 
     case MsgId::STOP:
         playbackActive = false;
         masterPlayIdx = 0;
-        logInfo(seq, "rx cmd %s idx reset", msgName(msg));
+        logInfo(txSeq++, "rx cmd %s idx reset", msgName(msg));
         break;
 
     case MsgId::STORE:
     {
+        // No per-row logging - see trackStoreRelay() for how upload progress
+        // is communicated (acks, not logs).
         const uint32_t row = decodeU32(payload);
-        const float theta0 = decodeF32(payload + 4);
-        const float theta5 = decodeF32(payload + 24);
-        const float omega0 = decodeF32(payload + 28);
 
         if (row == 0)
         {
             trajectoryRows = 0;
             playbackActive = false; // fresh upload invalidates in-flight playback, same as SuC.ino
+            logInfo(txSeq++, "upload starting");
         }
 
         if (row + 1 > trajectoryRows)
@@ -538,14 +657,6 @@ void handlePcPacket(const uint8_t *packet)
             trajectoryRows = row + 1;
         }
 
-        logDebug(
-            seq,
-            "rx store row=%lu theta0=%.3f theta5=%.3f omega0=%.3f",
-            (unsigned long)row,
-            (double)theta0,
-            (double)theta5,
-            (double)omega0
-        );
         break;
     }
 
@@ -557,7 +668,7 @@ void handlePcPacket(const uint8_t *packet)
         const uint32_t crc2 = decodeU32(payload + 12);
 
         logInfo(
-            seq,
+            txSeq++,
             "rx validate length=%lu crc32=[0x%08lX,0x%08lX,0x%08lX]",
             (unsigned long)length,
             (unsigned long)crc0,
@@ -568,23 +679,33 @@ void handlePcPacket(const uint8_t *packet)
     }
 
     default:
-        logWarning(seq, "rx unknown msgid=0x%02X", packet[MSGID_IDX]);
+        logWarning(txSeq++, "rx unknown msgid=0x%02X", packet[MSGID_IDX]);
         break;
     }
 
-    broadcastPacketToSlaves(packet);
+    const bool relayed = relayToSlaves(msg, payload);
+
+    if (msg == MsgId::STORE)
+    {
+        trackStoreRelay(decodeU32(payload), relayed);
+    }
+    else if (msg == MsgId::VALIDATE && storeNextRow > 0)
+    {
+        // Flush the final partial window so the PC isn't left waiting for an
+        // ack that the STORE_ACK_EVERY cadence would never send.
+        sendStoreAck(storeNextRow - 1);
+    }
 }
 
 void handleSlavePacket(uint8_t source, const uint8_t *packet)
 {
-    const uint8_t seq = packet[SEQ_IDX];
     const MsgId msg = (MsgId)packet[MSGID_IDX];
     const uint8_t *payload = packet + PAYLOAD_IDX;
     ParamId param;
 
     if (isGetParamMsg(msg))
     {
-        logDebug(seq, "rx source=%u get %s", (unsigned)source, paramName(msg));
+        logDebug(txSeq++, "rx source=%u get %s", (unsigned)source, paramName(msg));
         Serial.write(packet, PACKET_LEN);
         return;
     }
@@ -595,11 +716,11 @@ void handleSlavePacket(uint8_t source, const uint8_t *packet)
 
         if (paramIsU8(param))
         {
-            logDebug(seq, "rx source=%u set %s value=%u", (unsigned)source, paramName(param), (unsigned)decodeU8(payload));
+            logDebug(txSeq++, "rx source=%u set %s value=%u", (unsigned)source, paramName(param), (unsigned)decodeU8(payload));
         }
         else
         {
-            logDebug(seq, "rx source=%u set %s value=%.6f", (unsigned)source, paramName(param), (double)decodeF32(payload));
+            logDebug(txSeq++, "rx source=%u set %s value=%.6f", (unsigned)source, paramName(param), (double)decodeF32(payload));
         }
 
         Serial.write(packet, PACKET_LEN);
@@ -626,16 +747,16 @@ void handleSlavePacket(uint8_t source, const uint8_t *packet)
     case MsgId::RESET:
     case MsgId::JOG_UP:
     case MsgId::JOG_DOWN:
-        logDebug(seq, "rx source=%u cmd %s", (unsigned)source, msgName(msg));
+        logDebug(txSeq++, "rx source=%u cmd %s", (unsigned)source, msgName(msg));
         break;
 
     case MsgId::STORE:
-        logDebug(seq, "rx source=%u store row=%lu", (unsigned)source, (unsigned long)decodeU32(payload));
+        logDebug(txSeq++, "rx source=%u store row=%lu", (unsigned)source, (unsigned long)decodeU32(payload));
         break;
 
     case MsgId::VALIDATE:
         logInfo(
-            seq,
+            txSeq++,
             "rx source=%u validate length=%lu crc32=[0x%08lX,0x%08lX,0x%08lX]",
             (unsigned)source,
             (unsigned long)decodeU32(payload),
@@ -653,7 +774,7 @@ void handleSlavePacket(uint8_t source, const uint8_t *packet)
         {
             slaveCalPhase[slaveIdx] = (CalPhase)decodeU8(payload);
             slaveCalPhaseKnown[slaveIdx] = true;
-            logDebug(seq, "rx source=%u cal_status phase=%u", (unsigned)source, (unsigned)slaveCalPhase[slaveIdx]);
+            logDebug(txSeq++, "rx source=%u cal_status phase=%u", (unsigned)source, (unsigned)slaveCalPhase[slaveIdx]);
             updateCalibrationBarrier();
         }
 
@@ -661,7 +782,7 @@ void handleSlavePacket(uint8_t source, const uint8_t *packet)
         // source prefixed before forwarding to the PC (see CAL_STATUS_PC_PAYLOAD_LEN).
         uint8_t outPayload[CAL_STATUS_PC_PAYLOAD_LEN] = { source, decodeU8(payload) };
         uint8_t outPacket[PACKET_LEN];
-        buildPacket64(outPacket, seq, MsgId::CAL_STATUS, outPayload, sizeof(outPayload));
+        buildPacket64(outPacket, txSeq++, MsgId::CAL_STATUS, outPayload, sizeof(outPayload));
         Serial.write(outPacket, PACKET_LEN);
         return;
     }
@@ -674,13 +795,27 @@ void handleSlavePacket(uint8_t source, const uint8_t *packet)
         memcpy(outPayload + 1, payload, STATUS_PAYLOAD_LEN);
 
         uint8_t outPacket[PACKET_LEN];
-        buildPacket64(outPacket, seq, MsgId::STATUS, outPayload, sizeof(outPayload));
+        buildPacket64(outPacket, txSeq++, MsgId::STATUS, outPayload, sizeof(outPayload));
+        Serial.write(outPacket, PACKET_LEN);
+        return;
+    }
+
+    case MsgId::FEEDBACK:
+    {
+        // The u/y stream - source-prefixed like STATUS, forwarded silently
+        // (100Hz per enabled slave; logging it would triple its footprint).
+        uint8_t outPayload[FEEDBACK_PC_PAYLOAD_LEN];
+        outPayload[0] = source;
+        memcpy(outPayload + 1, payload, FEEDBACK_PAYLOAD_LEN);
+
+        uint8_t outPacket[PACKET_LEN];
+        buildPacket64(outPacket, txSeq++, MsgId::FEEDBACK, outPayload, sizeof(outPayload));
         Serial.write(outPacket, PACKET_LEN);
         return;
     }
 
     default:
-        logWarning(seq, "rx source=%u unknown msgid=0x%02X", (unsigned)source, packet[MSGID_IDX]);
+        logWarning(txSeq++, "rx source=%u unknown msgid=0x%02X", (unsigned)source, packet[MSGID_IDX]);
         break;
     }
 

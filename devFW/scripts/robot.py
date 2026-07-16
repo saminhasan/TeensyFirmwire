@@ -13,9 +13,11 @@ from time import time_ns
 from typing import Callable, Any
 import logging
 import os
+import threading
 
 import hexlink as hxlk
 from backend import SerialBackend
+from session_log import SessionRecorder
 from trajectory_upload import build_upload_packets
 
 
@@ -34,6 +36,8 @@ USB_COMMAND_PACKETS: dict[str, PacketFn] = {
     "reset": hxlk.reset,
     "jog_up": hxlk.jog_up,
     "jog_down": hxlk.jog_down,
+    "reboot": hxlk.reboot,
+    "status_req": hxlk.status_req,
 }
 
 PARAM_TARGETS = dict(hxlk.PARAM_ALIASES)
@@ -70,10 +74,27 @@ class Robot:
     def __init__(self, conn: Connection | None = None) -> None:
         self.conn = conn
         self.backend = SerialBackend()
+        self.session = SessionRecorder()
         self._buf = bytearray()
         self.tx_seq = 0
         self.rx_log_level = _log_level(os.environ.get("HEXLINK_RX_LOG_LEVEL", os.environ.get("HEXLINK_LOG_LEVEL")), logging.DEBUG)
         self.trajectory_capacity_rows: int | None = None
+
+        # Upload flow control - acks arrive on the backend reader thread,
+        # upload() waits on the command thread.
+        self._store_acked_row = -1
+        self._store_ack_event = threading.Event()
+
+        # Two threads can transmit (command thread + status poll thread);
+        # 64-byte packets must never interleave on the wire.
+        self._tx_lock = threading.Lock()
+
+        # PC-driven status poll: the firmware never sends telemetry
+        # unprompted (except the FEEDBACK stream while enabled), so the PC
+        # asks - once on connect, then every status_poll_s. <= 0 disables.
+        self.status_poll_s = float(os.environ.get("HEXLINK_STATUS_POLL_S", "2.0"))
+        self._poll_stop = threading.Event()
+        self._poll_thread: threading.Thread | None = None
 
         self.backend.on_rx = self._on_rx
         self.backend.on_ports = lambda ports: self._emit({"PORTS": ports})
@@ -104,13 +125,39 @@ class Robot:
         ok = self.backend.connect()
         if ok:
             log.debug("connect %s: ok", self.portStr)
+            self.session.start()
+            self._tx(hxlk.status_req)
+            self._start_status_poll()
         else:
             log.error("connect %s: failed", self.portStr)
         return ok
 
     def disconnect(self) -> None:
+        self._stop_status_poll()
         self.backend.disconnect()
+        self.session.stop()
         log.debug("disconnected")
+
+    def _start_status_poll(self) -> None:
+        if self.status_poll_s <= 0 or self._poll_thread is not None:
+            return
+
+        self._poll_stop.clear()
+        self._poll_thread = threading.Thread(target=self._status_poll_loop, daemon=True, name="status-poll")
+        self._poll_thread.start()
+
+    def _stop_status_poll(self) -> None:
+        if self._poll_thread is None:
+            return
+
+        self._poll_stop.set()
+        self._poll_thread.join(timeout=1.0)
+        self._poll_thread = None
+
+    def _status_poll_loop(self) -> None:
+        while not self._poll_stop.wait(self.status_poll_s):
+            if self.is_connected:
+                self._tx(hxlk.status_req)
 
     # ---- tx ----
 
@@ -120,7 +167,8 @@ class Robot:
         return self._write_packet(packet)
 
     def _write_packet(self, packet: bytes) -> bool:
-        ok = self.backend.write(packet)
+        with self._tx_lock:
+            ok = self.backend.write(packet)
 
         if ok:
             self.tx_seq = (packet[hxlk.SEQ_IDX] + 1) & 0xFF
@@ -135,6 +183,8 @@ class Robot:
             log.debug("tx ok seq=%03d msgid=0x%02X %s", packet[hxlk.SEQ_IDX], msgid, msg)
         else:
             log.error("tx failed seq=%03d msgid=0x%02X %s", packet[hxlk.SEQ_IDX], msgid, msg)
+
+        self.session.record("tx", {**self.decode_packet(packet), "ok": ok})
         return ok
 
     def send_command(self, command: str) -> bool:
@@ -211,13 +261,16 @@ class Robot:
 
         log.info("upload %s: %d rows", path, row_count)
 
-        for index, packet in enumerate(packets):
-            if not self._write_packet(packet):
-                row = index if index < row_count else "validate"
-                error = f"upload packet failed at {row}"
-                log.error("upload failed: %s", error)
-                self._emit({"UPLOAD": {"ok": False, "path": path, "rows": row_count, "error": error}})
-                return False
+        # Playback's 1kHz PLAY_IDX broadcast competes with STORE relays for
+        # the same master->slave links - stop it before pushing rows.
+        self._tx(hxlk.stop)
+
+        error = self._upload_windowed(packets[:-1], validate_packet)
+
+        if error is not None:
+            log.error("upload failed: %s", error)
+            self._emit({"UPLOAD": {"ok": False, "path": path, "rows": row_count, "error": error}})
+            return False
 
         result = {
             "ok": True,
@@ -228,13 +281,62 @@ class Robot:
 
         self._emit({"UPLOAD": result})
         log.info(
-            "upload validate sent rows=%d crc32_pairs=[0x%08X, 0x%08X, 0x%08X]",
+            "upload complete rows=%d crc32_pairs=[0x%08X, 0x%08X, 0x%08X]",
             row_count,
             crc32_values[0],
             crc32_values[1],
             crc32_values[2],
         )
         return True
+
+    def _reseq(self, packet: bytes) -> bytes:
+        return hxlk.packet(self.tx_seq, packet[hxlk.MSGID_IDX], packet[hxlk.PAYLOAD_IDX:hxlk.CRC_IDX])
+
+    # Windowed-ACK flow control: never more than STORE_WINDOW rows
+    # unacknowledged in flight. The master acks the highest contiguous row it
+    # relayed to all 3 slaves (every STORE_ACK_EVERY rows, plus on VALIDATE);
+    # a stalled window times out here and resends from the last ack - rows
+    # are idempotent, so resending is always safe. Returns None on success,
+    # an error string on failure.
+    def _upload_windowed(self, store_packets: list[bytes], validate_packet: bytes) -> str | None:
+        total = len(store_packets)
+        self._store_acked_row = -1
+        self._store_ack_event.clear()
+
+        next_to_send = 0
+        validate_sent = False
+        retries = 0
+
+        while True:
+            while next_to_send < total and next_to_send - self._store_acked_row <= hxlk.STORE_WINDOW:
+                if not self._write_packet(self._reseq(store_packets[next_to_send])):
+                    return f"serial write failed at row {next_to_send}"
+                next_to_send += 1
+
+            if next_to_send >= total and not validate_sent:
+                # All rows are out - VALIDATE both triggers the slaves' CRC
+                # check and flushes the master's final partial-window ack.
+                if not self._write_packet(self._reseq(validate_packet)):
+                    return "serial write failed at validate"
+                validate_sent = True
+
+            if self._store_ack_event.wait(timeout=1.0):
+                self._store_ack_event.clear()
+
+                if self._store_acked_row >= total - 1:
+                    return None
+
+                retries = 0
+                continue
+
+            retries += 1
+
+            if retries > 5:
+                return f"upload stalled at row {self._store_acked_row + 1} ({self._store_acked_row + 1}/{total} acked)"
+
+            log.warning("upload ack timeout, resending from row %d", self._store_acked_row + 1)
+            next_to_send = self._store_acked_row + 1
+            validate_sent = False
 
     # ---- rx: frame + decode ----
 
@@ -331,6 +433,18 @@ class Robot:
             decoded["status"] = hxlk.decode_status(payload)
             return decoded
 
+        if msgid == hxlk.MsgId.LINK_STATS:
+            decoded["link_stats"] = hxlk.decode_link_stats(payload)
+            return decoded
+
+        if msgid == hxlk.MsgId.FEEDBACK:
+            decoded["feedback"] = hxlk.decode_feedback(payload)
+            return decoded
+
+        if msgid == hxlk.MsgId.STORE_ACK:
+            decoded["store_ack"] = hxlk.decode_store_ack(payload)
+            return decoded
+
         return decoded
 
     def _log_rx(self, decoded: dict) -> None:
@@ -348,6 +462,13 @@ class Robot:
     def process_packet(self, packet: bytes) -> None:
         decoded = self.decode_packet(packet)
         self._log_rx(decoded)
+        self.session.record("rx", decoded)
+
+        ack = decoded.get("store_ack")
+        if isinstance(ack, int):
+            if ack > self._store_acked_row:
+                self._store_acked_row = ack
+            self._store_ack_event.set()
 
         if decoded.get("param") == "trajectory_capacity" and isinstance(decoded.get("value"), int):
             value = int(decoded["value"])
@@ -357,6 +478,12 @@ class Robot:
                     self.trajectory_capacity_rows = value
                 else:
                     self.trajectory_capacity_rows = min(self.trajectory_capacity_rows, value)
+
+        # FEEDBACK streams at 100Hz per enabled slave - it goes to the session
+        # log (above) but not through the UI pipe; the UI must never be a
+        # consumer that real-time data can back up behind.
+        if "feedback" in decoded:
+            return
 
         self._emit({"PACKET": decoded})
 

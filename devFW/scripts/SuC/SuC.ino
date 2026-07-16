@@ -16,7 +16,7 @@ static constexpr uint8_t AXIS_L_IDX = DEVICE_ID * 2 - 2;
 static constexpr uint8_t AXIS_R_IDX = DEVICE_ID * 2 - 1;
 
 static constexpr uint32_t TICK_US = 1000;
-static constexpr uint32_t TASK_START = 250;
+static constexpr uint32_t TASK_START = 150;
 static constexpr uint32_t TASK_END = TICK_US - TASK_START;
 
 static constexpr uint8_t RX_FRAMES_PER_LOOP = 1;
@@ -96,15 +96,21 @@ static bool estopActive = false;
 
 static constexpr float PARK_THETA_DEG = -60.0f;
 
-static constexpr uint32_t STATUS_INTERVAL_MS = 100;
-static uint32_t lastStatusMs = 0;
+// Telemetry is event-driven, never periodic: STATUS goes out once at boot,
+// whenever its flags byte changes, and on STATUS_REQ. The only stream is
+// FEEDBACK (u/y per axis) at FEEDBACK_INTERVAL_MS, and only while an axis
+// is enabled - an idle system produces zero packets.
+static uint32_t lastFeedbackMs = 0;
+static uint8_t lastSentStatusFlags = 0xFF; // impossible flags value = "never sent"
 
-// CAL_STATUS/STATUS are unsolicited (not a response to any particular
-// incoming packet), so unlike every other outgoing packet here they can't
-// echo a request's seq - they need their own free-running counter. Sharing
-// one counter between them is fine, master's gap-tracker just wants forward
-// progress on this slave's stream, not per-message-type continuity.
-static uint8_t telemetrySeq = 0;
+// Every outgoing packet uses this - not an echo of whatever request
+// triggered it. Real per-device monotonic counter, so the master's
+// HexlinkPacketParser gap-tracking (built for one continuous stream per
+// source) is actually correct instead of tripping every time a log/response
+// packet interleaves with the STATUS heartbeat. Trade-off: a log line no
+// longer shares its wire seq with the PC command that caused it - the
+// session recorder's timestamps are the correlation mechanism now instead.
+static uint8_t txSeq = 0;
 
 // Locked the first time this boot successfully ENABLEs - controller mode
 // must stay coherent for the whole session, no switching control interface
@@ -125,20 +131,24 @@ void calibrationTick();
 void playbackTick();
 void applyBodyTheta(float thetaDeg);
 void reportCalStatus(MotorAxis::CalPhase phase);
+uint8_t statusFlags();
 void sendStatus();
-void maybeSendStatus();
+void maybeSendStatusOnChange();
+void sendFeedback();
+void maybeSendFeedback();
+void updateTelemetry();
 void post();
 void handleFault();
 void dispatchPacket(uint8_t source, const uint8_t *packet);
 void handlePacket(const uint8_t *packet);
 uint32_t paramMask(ParamId param);
 void cacheParam(ParamId param, const uint8_t *payload);
-void logParam(uint8_t seq, ParamId param);
-void sendU32Param(uint8_t seq, MsgId msg, uint32_t value);
-bool storeTrajectoryRow(uint8_t seq, const uint8_t *payload);
+void logParam(ParamId param);
+void sendU32Param(MsgId msg, uint32_t value);
+bool storeTrajectoryRow(const uint8_t *payload);
 void resetTrajectoryUpload();
 uint32_t crc32Update(uint32_t crc, const uint8_t *data, size_t len);
-void validateTrajectory(uint8_t seq, const uint8_t *payload);
+void validateTrajectory(const uint8_t *payload);
 
 HexlinkSerialRx hostRx(SOURCE_HOST, serialRxStorage, SERIAL_RX_BUFFER_SIZE, dispatchPacket);
 
@@ -194,14 +204,18 @@ void setup()
 
 
     if (!axisLReady)
-        logError(0, "dev=%u axisL shaft angle unknown at boot, enable refused until confirmed", (unsigned)DEVICE_ID);
+        logError(txSeq++, "dev=%u axisL shaft angle unknown at boot, enable refused until confirmed", (unsigned)DEVICE_ID);
 
     if (!axisRReady)
-        logError(0, "dev=%u axisR shaft angle unknown at boot, enable refused until confirmed", (unsigned)DEVICE_ID);
+        logError(txSeq++, "dev=%u axisR shaft angle unknown at boot, enable refused until confirmed", (unsigned)DEVICE_ID);
 
     pre();
     rt.phase = AWAIT;
     timer1Khz.begin(onTick, TICK_US);
+
+    // One-shot boot snapshot - after this, STATUS only goes out on flag
+    // change or STATUS_REQ.
+    sendStatus();
 }
 
 void loop()
@@ -212,7 +226,7 @@ void loop()
     {
         faultLogPending = false;
         logCritical(
-            0,
+            txSeq++,
             "dev=%u scheduler fault tick=%lu since_us=%lu",
             (unsigned)DEVICE_ID,
             (unsigned long)faultTick,
@@ -225,7 +239,7 @@ void loop()
     else if (rt.phase == FAULT)
     {
         updateSerialTasks();
-        maybeSendStatus();
+        updateTelemetry();
     }
 }
 
@@ -305,7 +319,7 @@ void updateIdleTasks()
         }
     }
 
-    maybeSendStatus();
+    updateTelemetry();
 }
 
 void updateSerialTasks()
@@ -380,14 +394,11 @@ void reportCalStatus(MotorAxis::CalPhase phase)
 
     uint8_t payload[1] = { (uint8_t)phase };
     uint8_t packet[PACKET_LEN];
-    buildPacket64(packet, telemetrySeq++, MsgId::CAL_STATUS, payload, sizeof(payload));
+    buildPacket64(packet, txSeq++, MsgId::CAL_STATUS, payload, sizeof(payload));
     Serial.write(packet, PACKET_LEN);
 }
 
-// Periodic health/telemetry for the master (and, via its default forwarding,
-// the PC) - actual measured position (not just the commanded target), so it
-// reflects reality even mid-fault.
-void sendStatus()
+uint8_t statusFlags()
 {
     uint8_t flags = 0;
     if (axisL.enabled) flags |= STATUS_FLAG_AXIS_L_ENABLED;
@@ -397,6 +408,17 @@ void sendStatus()
     if (axisL.faultKnown && axisL.fault != 0) flags |= STATUS_FLAG_AXIS_L_FAULT;
     if (axisR.faultKnown && axisR.fault != 0) flags |= STATUS_FLAG_AXIS_R_FAULT;
     if (estopActive) flags |= STATUS_FLAG_ESTOP;
+    return flags;
+}
+
+// Health/state snapshot for the master (and, via its forwarding, the PC).
+// Event-driven: boot, flags-byte change, or STATUS_REQ - never periodic.
+// Carries actual measured position (not just the commanded target), so it
+// reflects reality even mid-fault.
+void sendStatus()
+{
+    const uint8_t flags = statusFlags();
+    lastSentStatusFlags = flags;
 
     const float thetaLDeg = axisL.motorToBodyFrame(axisL.positionRad) / DEG_TO_RAD_F;
     const float thetaRDeg = axisR.motorToBodyFrame(axisR.positionRad) / DEG_TO_RAD_F;
@@ -405,21 +427,66 @@ void sendStatus()
     payload[0] = flags;
     memcpy(payload + 1, &thetaLDeg, sizeof(float));
     memcpy(payload + 5, &thetaRDeg, sizeof(float));
+    encodeU32(payload + 9, hostRx.rxPackets());
+    encodeU32(payload + 13, hostRx.crcErrors());
+    encodeU32(payload + 17, hostRx.seqGaps());
 
     uint8_t packet[PACKET_LEN];
-    buildPacket64(packet, telemetrySeq++, MsgId::STATUS, payload, STATUS_PAYLOAD_LEN);
+    buildPacket64(packet, txSeq++, MsgId::STATUS, payload, STATUS_PAYLOAD_LEN);
     Serial.write(packet, PACKET_LEN);
 }
 
-void maybeSendStatus()
+void maybeSendStatusOnChange()
 {
-    const uint32_t now = millis();
+    if (statusFlags() != lastSentStatusFlags)
+        sendStatus();
+}
 
-    if (now - lastStatusMs < STATUS_INTERVAL_MS)
+// The one stream on the link: controller input u (commanded position target)
+// and measured output y (position + estimated velocity), per axis, body-frame
+// degrees, plus the current playhead row. Only sent while an axis is enabled -
+// a disabled motor returns no CAN feedback, so there is nothing to report.
+void sendFeedback()
+{
+    const float uL = axisL.motorToBodyFrame(axisL.positionTargetInMotorFrame) / DEG_TO_RAD_F;
+    const float yPosL = axisL.motorToBodyFrame(axisL.positionRad) / DEG_TO_RAD_F;
+    const float yVelL = (axisL.velocityEstRadS / axisL.dir) / DEG_TO_RAD_F;
+    const float uR = axisR.motorToBodyFrame(axisR.positionTargetInMotorFrame) / DEG_TO_RAD_F;
+    const float yPosR = axisR.motorToBodyFrame(axisR.positionRad) / DEG_TO_RAD_F;
+    const float yVelR = (axisR.velocityEstRadS / axisR.dir) / DEG_TO_RAD_F;
+
+    uint8_t payload[FEEDBACK_PAYLOAD_LEN];
+    memcpy(payload + 0, &uL, sizeof(float));
+    memcpy(payload + 4, &yPosL, sizeof(float));
+    memcpy(payload + 8, &yVelL, sizeof(float));
+    memcpy(payload + 12, &uR, sizeof(float));
+    memcpy(payload + 16, &yPosR, sizeof(float));
+    memcpy(payload + 20, &yVelR, sizeof(float));
+    encodeU32(payload + 24, playheadIndex);
+
+    uint8_t packet[PACKET_LEN];
+    buildPacket64(packet, txSeq++, MsgId::FEEDBACK, payload, FEEDBACK_PAYLOAD_LEN);
+    Serial.write(packet, PACKET_LEN);
+}
+
+void maybeSendFeedback()
+{
+    if (!axisL.enabled && !axisR.enabled)
         return;
 
-    lastStatusMs = now;
-    sendStatus();
+    const uint32_t now = millis();
+
+    if (now - lastFeedbackMs < FEEDBACK_INTERVAL_MS)
+        return;
+
+    lastFeedbackMs = now;
+    sendFeedback();
+}
+
+void updateTelemetry()
+{
+    maybeSendStatusOnChange();
+    maybeSendFeedback();
 }
 
 // Barrier-syncs axisL/axisR through MotorAxis::CalPhase: whichever axis
@@ -442,7 +509,7 @@ void calibrationTick()
         axisR.disable();
         calibrationActive = false;
         logError(
-            0,
+            txSeq++,
             "dev=%u calibration failed - sensor not found within travel limit axisL_phase=%u axisR_phase=%u",
             (unsigned)DEVICE_ID,
             (unsigned)lPhase,
@@ -478,7 +545,7 @@ void calibrationTick()
         calibrationActive = false;
         applyBodyTheta(0.0f);
         logInfo(
-            0,
+            txSeq++,
             "dev=%u calibration done offsetL=%.6f offsetR=%.6f",
             (unsigned)DEVICE_ID,
             (double)axisL.calOffsetRad,
@@ -515,7 +582,6 @@ void dispatchPacket(uint8_t source, const uint8_t *packet)
 
 void handlePacket(const uint8_t *packet)
 {
-    const uint8_t seq = packet[SEQ_IDX];
     const MsgId msg = (MsgId)packet[MSGID_IDX];
     const uint8_t *payload = packet + PAYLOAD_IDX;
     ParamId param;
@@ -524,7 +590,7 @@ void handlePacket(const uint8_t *packet)
     if (isGetParamMsg(msg))
     {
         msgParamId(msg, &param);
-        logParam(seq, param);
+        logParam(param);
         return;
     }
 
@@ -534,13 +600,13 @@ void handlePacket(const uint8_t *packet)
 
         if (paramIsReadOnly(param))
         {
-            logWarning(seq, "dev=%u rx set read-only %s ignored", (unsigned)DEVICE_ID, paramName(param));
+            logWarning(txSeq++, "dev=%u rx set read-only %s ignored", (unsigned)DEVICE_ID, paramName(param));
             return;
         }
 
         if (param == ParamId::CONTROLLER && controllerLocked)
         {
-            logWarning(seq, "dev=%u rx set %s refused - locked for this session", (unsigned)DEVICE_ID, paramName(param));
+            logWarning(txSeq++, "dev=%u rx set %s refused - locked for this session", (unsigned)DEVICE_ID, paramName(param));
             return;
         }
 
@@ -548,11 +614,11 @@ void handlePacket(const uint8_t *packet)
 
         if (paramIsU8(param))
         {
-            logInfo(seq, "dev=%u rx set %s value=%u", (unsigned)DEVICE_ID, paramName(param), (unsigned)decodeU8(payload));
+            logInfo(txSeq++, "dev=%u rx set %s value=%u", (unsigned)DEVICE_ID, paramName(param), (unsigned)decodeU8(payload));
         }
         else
         {
-            logInfo(seq, "dev=%u rx set %s value=%.6f", (unsigned)DEVICE_ID, paramName(param), (double)decodeF32(payload));
+            logInfo(txSeq++, "dev=%u rx set %s value=%.6f", (unsigned)DEVICE_ID, paramName(param), (double)decodeF32(payload));
         }
 
         return;
@@ -560,7 +626,7 @@ void handlePacket(const uint8_t *packet)
 
     if (isLogMsg(msg))
     {
-        logDebug(seq, "dev=%u rx log packet from host", (unsigned)DEVICE_ID);
+        logDebug(txSeq++, "dev=%u rx log packet from host", (unsigned)DEVICE_ID);
         return;
     }
 
@@ -574,12 +640,12 @@ void handlePacket(const uint8_t *packet)
         if (lOk && rOk)
         {
             controllerLocked = true;
-            logInfo(seq, "dev=%u rx cmd %s controller=%u locked", (unsigned)DEVICE_ID, msgName(msg), (unsigned)params.controller);
+            logInfo(txSeq++, "dev=%u rx cmd %s controller=%u locked", (unsigned)DEVICE_ID, msgName(msg), (unsigned)params.controller);
         }
         else
         {
             logError(
-                seq,
+                txSeq++,
                 "dev=%u rx cmd %s refused axisL_shaft_known=%u axisR_shaft_known=%u",
                 (unsigned)DEVICE_ID,
                 msgName(msg),
@@ -593,19 +659,19 @@ void handlePacket(const uint8_t *packet)
     case MsgId::DISABLE:
         axisL.disable();
         axisR.disable();
-        logInfo(seq, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
+        logInfo(txSeq++, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
         break;
 
     case MsgId::CALIBRATE:
         if (!axisL.enabled || !axisR.enabled)
         {
-            logError(seq, "dev=%u rx cmd %s refused - axes not enabled", (unsigned)DEVICE_ID, msgName(msg));
+            logError(txSeq++, "dev=%u rx cmd %s refused - axes not enabled", (unsigned)DEVICE_ID, msgName(msg));
             break;
         }
 
         if (playbackActive)
         {
-            logError(seq, "dev=%u rx cmd %s refused - playback active", (unsigned)DEVICE_ID, msgName(msg));
+            logError(txSeq++, "dev=%u rx cmd %s refused - playback active", (unsigned)DEVICE_ID, msgName(msg));
             break;
         }
 
@@ -613,7 +679,7 @@ void handlePacket(const uint8_t *packet)
         axisR.startCalibration();
         calibrationActive = true;
         calGateHeld = false;
-        logInfo(seq, "dev=%u rx cmd %s starting", (unsigned)DEVICE_ID, msgName(msg));
+        logInfo(txSeq++, "dev=%u rx cmd %s starting", (unsigned)DEVICE_ID, msgName(msg));
         break;
 
     case MsgId::CAL_GATE:
@@ -623,7 +689,7 @@ void handlePacket(const uint8_t *packet)
         if (held != calGateHeld)
         {
             calGateHeld = held;
-            logInfo(seq, "dev=%u rx cmd %s %s", (unsigned)DEVICE_ID, msgName(msg), held ? "hold" : "proceed");
+            logInfo(txSeq++, "dev=%u rx cmd %s %s", (unsigned)DEVICE_ID, msgName(msg), held ? "hold" : "proceed");
         }
         break;
     }
@@ -639,23 +705,23 @@ void handlePacket(const uint8_t *packet)
     case MsgId::PLAY:
         if (trajectoryRows == 0)
         {
-            logError(seq, "dev=%u rx cmd %s refused - no trajectory stored", (unsigned)DEVICE_ID, msgName(msg));
+            logError(txSeq++, "dev=%u rx cmd %s refused - no trajectory stored", (unsigned)DEVICE_ID, msgName(msg));
             break;
         }
 
         if (calibrationActive)
         {
-            logError(seq, "dev=%u rx cmd %s refused - calibration active", (unsigned)DEVICE_ID, msgName(msg));
+            logError(txSeq++, "dev=%u rx cmd %s refused - calibration active", (unsigned)DEVICE_ID, msgName(msg));
             break;
         }
 
         playbackActive = true;
-        logInfo(seq, "dev=%u rx cmd %s idx=%lu", (unsigned)DEVICE_ID, msgName(msg), (unsigned long)playheadIndex);
+        logInfo(txSeq++, "dev=%u rx cmd %s idx=%lu", (unsigned)DEVICE_ID, msgName(msg), (unsigned long)playheadIndex);
         break;
 
     case MsgId::PAUSE:
         playbackActive = false;
-        logInfo(seq, "dev=%u rx cmd %s idx=%lu", (unsigned)DEVICE_ID, msgName(msg), (unsigned long)playheadIndex);
+        logInfo(txSeq++, "dev=%u rx cmd %s idx=%lu", (unsigned)DEVICE_ID, msgName(msg), (unsigned long)playheadIndex);
         break;
 
     case MsgId::STOP:
@@ -663,42 +729,42 @@ void handlePacket(const uint8_t *packet)
         playheadIndex = 0;
         params.playhead = 0.0f;
         params.setMask |= paramMask(ParamId::PLAYHEAD);
-        logInfo(seq, "dev=%u rx cmd %s idx reset", (unsigned)DEVICE_ID, msgName(msg));
+        logInfo(txSeq++, "dev=%u rx cmd %s idx reset", (unsigned)DEVICE_ID, msgName(msg));
         break;
 
     case MsgId::PARK:
         if (!axisL.enabled || !axisR.enabled)
         {
-            logError(seq, "dev=%u rx cmd %s refused - axes not enabled", (unsigned)DEVICE_ID, msgName(msg));
+            logError(txSeq++, "dev=%u rx cmd %s refused - axes not enabled", (unsigned)DEVICE_ID, msgName(msg));
             break;
         }
 
         if (calibrationActive || playbackActive)
         {
-            logError(seq, "dev=%u rx cmd %s refused - calibration/playback active", (unsigned)DEVICE_ID, msgName(msg));
+            logError(txSeq++, "dev=%u rx cmd %s refused - calibration/playback active", (unsigned)DEVICE_ID, msgName(msg));
             break;
         }
 
         applyBodyTheta(PARK_THETA_DEG);
-        logInfo(seq, "dev=%u rx cmd %s theta=%.1f", (unsigned)DEVICE_ID, msgName(msg), (double)PARK_THETA_DEG);
+        logInfo(txSeq++, "dev=%u rx cmd %s theta=%.1f", (unsigned)DEVICE_ID, msgName(msg), (double)PARK_THETA_DEG);
         break;
 
     case MsgId::STAGE:
         if (!axisL.enabled || !axisR.enabled)
         {
-            logError(seq, "dev=%u rx cmd %s refused - axes not enabled", (unsigned)DEVICE_ID, msgName(msg));
+            logError(txSeq++, "dev=%u rx cmd %s refused - axes not enabled", (unsigned)DEVICE_ID, msgName(msg));
             break;
         }
 
         if (trajectoryRows == 0)
         {
-            logError(seq, "dev=%u rx cmd %s refused - no trajectory stored", (unsigned)DEVICE_ID, msgName(msg));
+            logError(txSeq++, "dev=%u rx cmd %s refused - no trajectory stored", (unsigned)DEVICE_ID, msgName(msg));
             break;
         }
 
         if (calibrationActive || playbackActive)
         {
-            logError(seq, "dev=%u rx cmd %s refused - calibration/playback active", (unsigned)DEVICE_ID, msgName(msg));
+            logError(txSeq++, "dev=%u rx cmd %s refused - calibration/playback active", (unsigned)DEVICE_ID, msgName(msg));
             break;
         }
 
@@ -707,7 +773,7 @@ void handlePacket(const uint8_t *packet)
         axisR.setPositionTarget(axisR.bodyToMotorFrame(trajectory[0].theta[1]), 0.0f);
         params.playhead = 0.0f;
         params.setMask |= paramMask(ParamId::PLAYHEAD);
-        logInfo(seq, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
+        logInfo(txSeq++, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
         break;
 
     case MsgId::ESTOP:
@@ -716,12 +782,12 @@ void handlePacket(const uint8_t *packet)
         calibrationActive = false;
         playbackActive = false;
         estopActive = true;
-        logInfo(seq, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
+        logInfo(txSeq++, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
         break;
 
     case MsgId::JOG_UP:
     case MsgId::JOG_DOWN:
-        logInfo(seq, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
+        logInfo(txSeq++, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
         break;
 
     case MsgId::RESET:
@@ -729,37 +795,46 @@ void handlePacket(const uint8_t *packet)
         {
             faultLatched = false;
             move(FAULT, AWAIT);
-            logInfo(seq, "dev=%u rx cmd %s scheduler fault cleared", (unsigned)DEVICE_ID, msgName(msg));
+            logInfo(txSeq++, "dev=%u rx cmd %s scheduler fault cleared", (unsigned)DEVICE_ID, msgName(msg));
         }
         else
         {
-            logInfo(seq, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
+            logInfo(txSeq++, "dev=%u rx cmd %s", (unsigned)DEVICE_ID, msgName(msg));
         }
         break;
 
+    case MsgId::REBOOT:
+        axisL.disable();
+        axisR.disable();
+        logCritical(txSeq++, "dev=%u rx cmd %s - rebooting now", (unsigned)DEVICE_ID, msgName(msg));
+        Serial.flush();
+        delay(20);
+        SCB_AIRCR = 0x05FA0004;
+        break;
+
+    case MsgId::STATUS_REQ:
+        sendStatus();
+        break;
+
+    // No per-row logging - an 8k-row upload arriving near line rate must not
+    // generate 8k log packets back up the same link. Row 0 marks the start;
+    // errors and the VALIDATE result cover the rest.
     case MsgId::STORE:
-        storeTrajectoryRow(seq, payload);
-        logDebug(
-            seq,
-            "dev=%u rx store row=%lu axes=%u,%u theta=%.3f,%.3f omega=%.3f,%.3f",
-            (unsigned)DEVICE_ID,
-            (unsigned long)decodeU32(payload),
-            (unsigned)AXIS_L_IDX,
-            (unsigned)AXIS_R_IDX,
-            (double)decodeF32(payload + 4 + 4 * AXIS_L_IDX),
-            (double)decodeF32(payload + 4 + 4 * AXIS_R_IDX),
-            (double)decodeF32(payload + 28 + 4 * AXIS_L_IDX),
-            (double)decodeF32(payload + 28 + 4 * AXIS_R_IDX)
-        );
+        if (decodeU32(payload) == 0)
+        {
+            logInfo(txSeq++, "dev=%u upload starting", (unsigned)DEVICE_ID);
+        }
+
+        storeTrajectoryRow(payload);
         break;
 
     case MsgId::VALIDATE:
-        validateTrajectory(seq, payload);
+        validateTrajectory(payload);
         break;
 
     default:
         logWarning(
-            seq,
+            txSeq++,
             "dev=%u rx unknown msgid=0x%02X",
             (unsigned)DEVICE_ID,
             packet[MSGID_IDX]
@@ -768,17 +843,17 @@ void handlePacket(const uint8_t *packet)
     }
 }
 
-void sendU32Param(uint8_t seq, MsgId msg, uint32_t value)
+void sendU32Param(MsgId msg, uint32_t value)
 {
     uint8_t payload[4];
     uint8_t packet[PACKET_LEN];
 
     encodeU32(payload, value);
-    buildPacket64(packet, seq, msg, payload, sizeof(payload));
+    buildPacket64(packet, txSeq++, msg, payload, sizeof(payload));
     Serial.write(packet, PACKET_LEN);
 }
 
-bool storeTrajectoryRow(uint8_t seq, const uint8_t *payload)
+bool storeTrajectoryRow(const uint8_t *payload)
 {
     const uint32_t row = decodeU32(payload);
 
@@ -792,7 +867,7 @@ bool storeTrajectoryRow(uint8_t seq, const uint8_t *payload)
         trajectoryDropped++;
         trajectoryOverflow = true;
         logError(
-            seq,
+            txSeq++,
             "dev=%u trajectory row overflow row=%lu capacity=%lu dropped=%lu",
             (unsigned)DEVICE_ID,
             (unsigned long)row,
@@ -856,7 +931,7 @@ uint32_t crc32Update(uint32_t crc, const uint8_t *data, size_t len)
     return ~crc;
 }
 
-void validateTrajectory(uint8_t seq, const uint8_t *payload)
+void validateTrajectory(const uint8_t *payload)
 {
     const uint32_t expectedLength = decodeU32(payload);
     const uint32_t expectedCrc32 = decodeU32(payload + 4 + 4 * (DEVICE_ID - 1));
@@ -867,7 +942,7 @@ void validateTrajectory(uint8_t seq, const uint8_t *payload)
     if (lengthOk && crcOk && capacityOk)
     {
         logInfo(
-            seq,
+            txSeq++,
             "dev=%u validate ok length=%lu pair=%u crc32=0x%08lX capacity=%lu",
             (unsigned)DEVICE_ID,
             (unsigned long)expectedLength,
@@ -879,7 +954,7 @@ void validateTrajectory(uint8_t seq, const uint8_t *payload)
     }
 
     logError(
-        seq,
+        txSeq++,
         "dev=%u validate fail length=%lu stored=%lu seen=%lu crc32=0x%08lX calc=0x%08lX dropped=%lu overflow=%u",
         (unsigned)DEVICE_ID,
         (unsigned long)expectedLength,
@@ -944,53 +1019,53 @@ void cacheParam(ParamId param, const uint8_t *payload)
     params.setMask |= paramMask(param);
 }
 
-void logParam(uint8_t seq, ParamId param)
+void logParam(ParamId param)
 {
     switch (param)
     {
     case ParamId::JOG_STEP:
-        logInfo(seq, "dev=%u get jog_step value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.jogStep, (unsigned)((params.setMask & paramMask(param)) != 0));
+        logInfo(txSeq++, "dev=%u get jog_step value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.jogStep, (unsigned)((params.setMask & paramMask(param)) != 0));
         break;
 
     case ParamId::THETA:
-        logInfo(seq, "dev=%u get theta value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.theta, (unsigned)((params.setMask & paramMask(param)) != 0));
+        logInfo(txSeq++, "dev=%u get theta value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.theta, (unsigned)((params.setMask & paramMask(param)) != 0));
         break;
 
     case ParamId::KP:
-        logInfo(seq, "dev=%u get Kp value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.kp, (unsigned)((params.setMask & paramMask(param)) != 0));
+        logInfo(txSeq++, "dev=%u get Kp value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.kp, (unsigned)((params.setMask & paramMask(param)) != 0));
         break;
 
     case ParamId::KD:
-        logInfo(seq, "dev=%u get Kd value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.kd, (unsigned)((params.setMask & paramMask(param)) != 0));
+        logInfo(txSeq++, "dev=%u get Kd value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.kd, (unsigned)((params.setMask & paramMask(param)) != 0));
         break;
 
     case ParamId::KV:
-        logInfo(seq, "dev=%u get Kv value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.kv, (unsigned)((params.setMask & paramMask(param)) != 0));
+        logInfo(txSeq++, "dev=%u get Kv value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.kv, (unsigned)((params.setMask & paramMask(param)) != 0));
         break;
 
     case ParamId::FC:
-        logInfo(seq, "dev=%u get Fc value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.fc, (unsigned)((params.setMask & paramMask(param)) != 0));
+        logInfo(txSeq++, "dev=%u get Fc value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.fc, (unsigned)((params.setMask & paramMask(param)) != 0));
         break;
 
     case ParamId::CONTROLLER:
-        logInfo(seq, "dev=%u get controller value=%u set=%u", (unsigned)DEVICE_ID, (unsigned)params.controller, (unsigned)((params.setMask & paramMask(param)) != 0));
+        logInfo(txSeq++, "dev=%u get controller value=%u set=%u", (unsigned)DEVICE_ID, (unsigned)params.controller, (unsigned)((params.setMask & paramMask(param)) != 0));
         break;
 
     case ParamId::CALIBRATION_LEVEL:
-        logInfo(seq, "dev=%u get calibration_level value=%u set=%u", (unsigned)DEVICE_ID, (unsigned)params.calibrationLevel, (unsigned)((params.setMask & paramMask(param)) != 0));
+        logInfo(txSeq++, "dev=%u get calibration_level value=%u set=%u", (unsigned)DEVICE_ID, (unsigned)params.calibrationLevel, (unsigned)((params.setMask & paramMask(param)) != 0));
         break;
 
     case ParamId::PLAYHEAD:
-        logInfo(seq, "dev=%u get playhead value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.playhead, (unsigned)((params.setMask & paramMask(param)) != 0));
+        logInfo(txSeq++, "dev=%u get playhead value=%.6f set=%u", (unsigned)DEVICE_ID, (double)params.playhead, (unsigned)((params.setMask & paramMask(param)) != 0));
         break;
 
     case ParamId::TRAJECTORY_CAPACITY:
-        sendU32Param(seq, MsgId::GET_TRAJECTORY_CAPACITY, (uint32_t)TRAJECTORY_CAPACITY_ROWS);
-        logDebug(seq, "dev=%u get trajectory_capacity value=%lu rows=%lu dropped=%lu", (unsigned)DEVICE_ID, (unsigned long)TRAJECTORY_CAPACITY_ROWS, (unsigned long)trajectoryRows, (unsigned long)trajectoryDropped);
+        sendU32Param(MsgId::GET_TRAJECTORY_CAPACITY, (uint32_t)TRAJECTORY_CAPACITY_ROWS);
+        logDebug(txSeq++, "dev=%u get trajectory_capacity value=%lu rows=%lu dropped=%lu", (unsigned)DEVICE_ID, (unsigned long)TRAJECTORY_CAPACITY_ROWS, (unsigned long)trajectoryRows, (unsigned long)trajectoryDropped);
         break;
 
     default:
-        logWarning(seq, "dev=%u get unknown param=%u", (unsigned)DEVICE_ID, (unsigned)param);
+        logWarning(txSeq++, "dev=%u get unknown param=%u", (unsigned)DEVICE_ID, (unsigned)param);
         break;
     }
 }
@@ -1001,6 +1076,6 @@ void ext_output1(const CAN_message_t &msg)
     else if (msg.bus == 2)
         receiveCanR(msg);
     else
-        logError(0, "error : canbus %u", msg.bus);
+        logError(txSeq++, "error : canbus %u", msg.bus);
 
 }
