@@ -479,9 +479,9 @@ class Robot:
                 else:
                     self.trajectory_capacity_rows = min(self.trajectory_capacity_rows, value)
 
-        # FEEDBACK streams at 100Hz per enabled slave - it goes to the session
-        # log (above) but not through the UI pipe; the UI must never be a
-        # consumer that real-time data can back up behind.
+        # FEEDBACK streams at 200Hz per enabled slave (FEEDBACK_INTERVAL_MS=5)
+        # - it goes to the session log (above) but not through the UI pipe; the
+        # UI must never be a consumer that real-time data can back up behind.
         if "feedback" in decoded:
             return
 

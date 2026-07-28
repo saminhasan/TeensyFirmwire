@@ -28,10 +28,11 @@ INPUT_COLUMNS = (
     ("CONTROLLER", "CTRL TYPE", "controller"),
     ("CAL_LEVEL", "CAL LEVEL", "calibration_level"),
 )
-INPUT_LABELS = {name: label for name, label, _ in INPUT_COLUMNS}
-INPUT_NAMES_BY_LABEL = {label: name for name, label, _ in INPUT_COLUMNS}
 INPUT_TARGETS = {name: target for name, _, target in INPUT_COLUMNS}
-INPUT_MENU_VALUES = [label for _, label, _ in INPUT_COLUMNS]
+
+# Config tab grid: PARAM | VALUE | RANGE | GET | SET
+INPUT_GRID_WEIGHTS = (3, 3, 2, 2, 2)
+INPUT_GRID_HEADERS = ("PARAM", "VALUE", "RANGE", "", "")
 
 UPLOAD_DIR = None
 
@@ -62,7 +63,9 @@ class App(ctk.CTk):
 
         self.running = True
         self.input_values = {k: float(v["default"]) for k, v in INPUTS.items()}
-        self.selected_input = INPUT_COLUMNS[0][0]
+
+        # One entry widget per parameter, filled in by create_input_section.
+        self.input_entries: dict[str, ctk.CTkEntry] = {}
 
         self.font = ctk.CTkFont(family="Consolas", size=16, weight="bold")
         self.label_font = ctk.CTkFont(family="Consolas", size=15, weight="bold")
@@ -164,74 +167,48 @@ class App(ctk.CTk):
                 log.debug("server message: %s", msg)
 
     def restore_entry(self, name: str) -> None:
-        self.input_entry.delete(0, "end")
-        self.input_entry.configure(placeholder_text=f"{self.input_values[name]:g}")
+        """Clear the row's typed text and show the last committed value again."""
+        entry = self.input_entries[name]
+        entry.delete(0, "end")
+        entry.configure(placeholder_text=f"{self.input_values[name]:g}")
 
     def set_entry_value(self, name: str, value: float) -> None:
         self.input_values[name] = value
+        self.restore_entry(name)
 
-        if name == self.selected_input:
-            self.input_entry.delete(0, "end")
-            self.input_entry.configure(placeholder_text=f"{value:g}")
+    def commit_value(self, name: str) -> float | None:
+        """Validate one row's entry and latch it. None if it can't be used.
 
-    def commit_values(self, *names: str) -> dict[str, float] | None:
-        if len(names) > 1:
-            return {name: self.input_values[name] for name in names}
-
-        values = {}
-
-        for name in names:
-            raw = self.input_entry.get().strip() or self.input_values[name]
-
-            v = parse_float(name, raw)
-            if v is None:
-                for n in names:
-                    self.restore_entry(n)
-
-                self.focus_set()
-                return
-
-            values[name] = v
-
-        for name, value in values.items():
-            self.set_entry_value(name, value)
+        Empty means "resend what's already shown". Anything that isn't a finite
+        number inside the parameter's range is rejected here and the row snaps
+        back to its previous value, so a typo never reaches the firmware.
+        """
+        raw = self.input_entries[name].get().strip() or self.input_values[name]
+        value = parse_float(name, raw)
 
         self.focus_set()
-        return values
+
+        if value is None:
+            self.restore_entry(name)
+            return None
+
+        self.set_entry_value(name, value)
+        return value
 
     def get_input(self, name: str) -> None:
         self.emit("get", INPUT_TARGETS[name])
 
     def set_input(self, name: str) -> None:
-        values = self.commit_values(name)
+        value = self.commit_value(name)
 
-        if values is None:
+        if value is None:
             return
 
-        self.emit("set", {"name": INPUT_TARGETS[name], "value": values[name]})
+        self.emit("set", {"name": INPUT_TARGETS[name], "value": value})
 
-    def select_input(self, label: str) -> None:
-        self.selected_input = INPUT_NAMES_BY_LABEL[label]
-        self.restore_entry(self.selected_input)
-        self.update_selected_input_state()
-
-    def get_selected_input(self) -> None:
-        self.get_input(self.selected_input)
-
-    def set_selected_input(self, _event=None):
-        self.set_input(self.selected_input)
+    def on_entry_return(self, name: str):
+        self.set_input(name)
         return "break"
-
-    def update_selected_input_state(self) -> None:
-        limits = INPUTS[self.selected_input]
-        unit = limits["unit"]
-        info = f"{limits['lo']:g} .. {limits['hi']:g}"
-
-        if unit:
-            info = f"{info} {unit}"
-
-        self.input_info.configure(text=info)
-        self.get_input_button.configure(state="normal" if limits.get("get", True) else "disabled")
 
     def update_port_list(self, ports: list[str]) -> None:
         if ports:
@@ -310,7 +287,8 @@ class App(ctk.CTk):
 
         op_tab.grid_rowconfigure(0, weight=2)
         op_tab.grid_rowconfigure(1, weight=3)
-        config_tab.grid_rowconfigure(0, weight=0)
+        # The param table is one row per parameter now, so it wants the height.
+        config_tab.grid_rowconfigure(0, weight=1)
 
         self.create_command_section(op_tab)
         self.create_motion_section(op_tab)
@@ -507,85 +485,87 @@ class App(ctk.CTk):
         )
 
     def create_input_section(self, parent) -> None:
+        """Every parameter on its own row - name, entry, range, GET, SET.
+
+        Replaces a dropdown that showed one parameter at a time: with only 8 of
+        them there is no reason to make the operator page through a menu to see
+        what a gain is currently set to.
+        """
         panel = self.section(parent, 0, 0, NCOLS)
 
-        for c, wt in enumerate([0, 2, 0, 2, 2, 1, 1]):
-            panel.grid_columnconfigure(c, weight=wt, uniform="inputs" if wt else None)
-        panel.grid_rowconfigure(1, weight=1)
+        for c, weight in enumerate(INPUT_GRID_WEIGHTS):
+            panel.grid_columnconfigure(c, weight=weight, uniform="param_cols")
 
-        self.add(
-            self.label(panel, "SELECT", anchor="w", text_color="#b0b0b0"),
-            row=1,
-            column=0,
-            padx=(12, 6),
-            pady=(8, 14),
-            sticky="w",
-        )
+        for c, text in enumerate(INPUT_GRID_HEADERS):
+            if not text:
+                continue
 
-        self.input_selector = self.add(
-            ctk.CTkOptionMenu(
-                panel,
-                values=INPUT_MENU_VALUES,
-                command=self.select_input,
-                font=self.font,
-                dropdown_font=self.font,
-                corner_radius=6,
-            ),
-            row=1,
-            column=1,
-            padx=6,
-            pady=(8, 14),
-            sticky="ew",
-        )
-        self.input_selector.set(INPUT_LABELS[self.selected_input])
+            self.add(
+                self.label(panel, text, anchor="w", text_color="#b0b0b0"),
+                row=0,
+                column=c,
+                padx=((12, 6) if c == 0 else (6, 6)),
+                pady=(10, 2),
+                sticky="w",
+            )
 
-        self.add(
-            self.label(panel, "VALUE", anchor="w", text_color="#b0b0b0"),
-            row=1,
-            column=2,
-            padx=(14, 6),
-            pady=(8, 14),
-            sticky="w",
-        )
+        for row, (name, label, _target) in enumerate(INPUT_COLUMNS, start=1):
+            limits = INPUTS[name]
+            panel.grid_rowconfigure(row, weight=1)
 
-        self.input_entry = self.add(
-            self.entry(panel, f"{self.input_values[self.selected_input]:g}"),
-            row=1,
-            column=3,
-            padx=6,
-            pady=(8, 14),
-            sticky="ew",
-        )
-        self.input_entry.bind("<Return>", self.set_selected_input)
+            self.add(
+                self.label(panel, label, anchor="w"),
+                row=row,
+                column=0,
+                padx=(12, 6),
+                pady=4,
+                sticky="w",
+            )
 
-        self.input_info = self.add(
-            self.label(panel, "", anchor="w", text_color="#b0b0b0"),
-            row=1,
-            column=4,
-            padx=6,
-            pady=(8, 14),
-            sticky="ew",
-        )
+            entry = self.add(
+                self.entry(panel, f"{self.input_values[name]:g}"),
+                row=row,
+                column=1,
+                padx=6,
+                pady=4,
+                sticky="ew",
+            )
+            # Default arg binds this row's name - a bare closure would capture
+            # the loop variable and leave every row setting the last parameter.
+            entry.bind("<Return>", lambda _event, n=name: self.on_entry_return(n))
+            self.input_entries[name] = entry
 
-        self.get_input_button = self.add(
-            self.button(panel, "GET", self.get_selected_input),
-            row=1,
-            column=5,
-            padx=6,
-            pady=(8, 14),
-            sticky="nsew",
-        )
+            info = f"{limits['lo']:g} .. {limits['hi']:g}"
 
-        self.add(
-            self.button(panel, "SET", self.set_selected_input),
-            row=1,
-            column=6,
-            padx=6,
-            pady=(8, 14),
-            sticky="nsew",
-        )
+            if limits["unit"]:
+                info = f"{info} {limits['unit']}"
 
-        self.update_selected_input_state()
+            self.add(
+                self.label(panel, info, anchor="w", text_color="#b0b0b0"),
+                row=row,
+                column=2,
+                padx=6,
+                pady=4,
+                sticky="w",
+            )
+
+            self.add(
+                self.button(panel, "GET", lambda n=name: self.get_input(n)),
+                row=row,
+                column=3,
+                padx=6,
+                pady=4,
+                sticky="nsew",
+            )
+
+            self.add(
+                self.button(panel, "SET", lambda n=name: self.set_input(n)),
+                row=row,
+                column=4,
+                padx=6,
+                pady=(4, 4),
+                sticky="nsew",
+            )
 
     def on_closing(self) -> None:
         self.emit("cmd", "exit")

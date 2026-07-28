@@ -58,6 +58,59 @@ static CalPhase slaveCalPhase[NUM_SLAVES];
 static bool slaveCalPhaseKnown[NUM_SLAVES] = { false, false, false };
 static bool slaveCalGateHeld[NUM_SLAVES] = { false, false, false };
 
+// Each slave's last reported STATUS flags, cached off the STATUS packets that
+// already pass through here on their way to the PC.
+//
+// Every slave already refuses CALIBRATE when its own axes aren't enabled - but
+// it refuses *alone*. If one motor fails to arm, that slave stands still while
+// the other two sweep a mechanically coupled platform, which is worse than not
+// calibrating at all. Only the master sees all three, so only the master can
+// refuse on behalf of the whole rig.
+//
+// Staleness isn't a concern: a slave sends STATUS on boot, on any flags change
+// (so a failed arm leaves the last honest value standing, and a successful one
+// reports immediately), and on STATUS_REQ - which the PC polls every 2s.
+static uint8_t slaveStatusFlags[NUM_SLAVES] = { 0, 0, 0 };
+static bool slaveStatusKnown[NUM_SLAVES] = { false, false, false };
+
+// Body-frame position of all 6 axes, in degrees, scraped from the STATUS and
+// FEEDBACK packets already passing through on their way to the PC. Only used
+// to seed the theta ramp below when the master has no commanded value of its
+// own yet (e.g. straight after calibration).
+static float slaveThetaL[NUM_SLAVES] = { 0.0f, 0.0f, 0.0f };
+static float slaveThetaR[NUM_SLAVES] = { 0.0f, 0.0f, 0.0f };
+static bool slaveThetaKnown[NUM_SLAVES] = { false, false, false };
+
+// Theta ramp - the master-side anti-snap.
+//
+// SET_THETA and PARK used to be relayed straight through, so a slave went from
+// wherever it stood to the new angle in a single step and the driver chased
+// that at whatever authority it had. Now the master walks the commanded angle
+// there in jog-step increments and broadcasts each one, so the slaves only
+// ever see small moves and need no ramp logic of their own.
+//
+// Tracking the *last commanded* angle rather than measured position is what
+// makes this work with a broadcast scalar: SET_THETA has no per-axis
+// addressing, so every axis was last told the same angle and a single ramp is
+// correct for all of them. Measured position only seeds it (as the mean of
+// whatever axes have reported) for the first move after boot or calibration,
+// where nothing has been commanded yet.
+static constexpr float PARK_THETA_DEG = -60.0f; // must match SuC.ino
+static constexpr float THETA_RAMP_DEFAULT_STEP_DEG = 0.5f;
+static constexpr uint32_t THETA_RAMP_INTERVAL_TICKS = 10; // 100Hz - one step per 10ms
+
+static bool thetaRampActive = false;
+static bool thetaRampKnown = false; // is thetaRampCurrentDeg meaningful yet?
+static float thetaRampCurrentDeg = 0.0f;
+static float thetaRampTargetDeg = 0.0f;
+static uint32_t thetaRampTickCounter = 0;
+
+// Step size, cached from whatever the PC last set jog_step to (it passes
+// through here on its way to the slaves). Falls back to the default until
+// then; a zero or negative value would stall the ramp forever, so it is
+// never accepted.
+static float jogStepDeg = THETA_RAMP_DEFAULT_STEP_DEG;
+
 // Playback sync: master is the sole clock authority for row index, broadcast
 // every control tick via PLAY_IDX. trajectoryRows is observed in passing
 // from STORE/VALIDATE traffic already being relayed - master never stores
@@ -111,6 +164,12 @@ bool relayToSlaves(MsgId msg, const uint8_t *payload);
 void sendStoreAck(uint32_t row);
 void trackStoreRelay(uint32_t row, bool relayed);
 void updateSlavePresence();
+bool allAxesArmed();
+void armStateString(char *out);
+void sendThetaToSlaves(float deg);
+void startThetaRamp(float targetDeg, const char *why);
+void cancelThetaRamp(const char *why);
+void updateThetaRamp();
 void processRx();
 void processSlaveRx();
 void sendCalGate(uint8_t source, bool hold);
@@ -257,8 +316,120 @@ void pre()
 {
 }
 
+// One SET_THETA broadcast, built with the master's own txSeq like everything
+// else it originates.
+void sendThetaToSlaves(float deg)
+{
+    uint8_t payload[4];
+    memcpy(payload, &deg, sizeof(deg));
+
+    uint8_t packet[PACKET_LEN];
+    buildPacket64(packet, txSeq++, MsgId::SET_THETA, payload, sizeof(payload));
+    broadcastPacketToSlaves(packet);
+}
+
+// Begins walking the commanded body angle toward targetDeg.
+void startThetaRamp(float targetDeg, const char *why)
+{
+    if (!thetaRampKnown)
+    {
+        // Nothing commanded yet this session - seed from whatever the axes
+        // have reported. The mean is as good as anything here: all 6 are
+        // normally at the same commanded angle, and they only differ at all
+        // straight after calibration, where each stopped at its own sensor.
+        float sum = 0.0f;
+        uint8_t count = 0;
+
+        for (uint8_t i = 0; i < NUM_SLAVES; i++)
+        {
+            if (!slaveThetaKnown[i])
+                continue;
+
+            sum += slaveThetaL[i] + slaveThetaR[i];
+            count += 2;
+        }
+
+        if (count > 0)
+        {
+            thetaRampCurrentDeg = sum / (float)count;
+            thetaRampKnown = true;
+        }
+    }
+
+    if (!thetaRampKnown)
+    {
+        // No telemetry at all - there is no honest starting point to ramp
+        // from, and inventing one would move the platform from a position
+        // nobody knows. Pass the command through unramped and say so.
+        logWarning(
+            txSeq++,
+            "theta %s -> %.2f sent unramped - no slave has reported a position yet",
+            why,
+            (double)targetDeg
+        );
+        sendThetaToSlaves(targetDeg);
+        thetaRampCurrentDeg = targetDeg;
+        thetaRampKnown = true;
+        thetaRampActive = false;
+        return;
+    }
+
+    thetaRampTargetDeg = targetDeg;
+    thetaRampTickCounter = 0;
+    thetaRampActive = true;
+
+    logInfo(
+        txSeq++,
+        "theta %s ramp %.2f -> %.2f step=%.3f",
+        why,
+        (double)thetaRampCurrentDeg,
+        (double)targetDeg,
+        (double)jogStepDeg
+    );
+}
+
+void cancelThetaRamp(const char *why)
+{
+    if (!thetaRampActive)
+        return;
+
+    thetaRampActive = false;
+    logInfo(txSeq++, "theta ramp cancelled at %.2f (%s)", (double)thetaRampCurrentDeg, why);
+}
+
+// One jog-step every THETA_RAMP_INTERVAL_TICKS. Called from tickTask, so it
+// runs whether or not playback is going.
+void updateThetaRamp()
+{
+    if (!thetaRampActive)
+        return;
+
+    if (++thetaRampTickCounter < THETA_RAMP_INTERVAL_TICKS)
+        return;
+
+    thetaRampTickCounter = 0;
+
+    const float remaining = thetaRampTargetDeg - thetaRampCurrentDeg;
+    const float step = jogStepDeg > 0.0f ? jogStepDeg : THETA_RAMP_DEFAULT_STEP_DEG;
+
+    if (fabsf(remaining) <= step)
+    {
+        // Land exactly on the requested angle rather than a step short of it.
+        thetaRampCurrentDeg = thetaRampTargetDeg;
+        thetaRampActive = false;
+    }
+    else
+    {
+        thetaRampCurrentDeg += remaining > 0.0f ? step : -step;
+    }
+
+    sendThetaToSlaves(thetaRampCurrentDeg);
+}
+
 void tickTask()
 {
+    updateThetaRamp();
+
     if (!playbackActive || trajectoryRows == 0)
         return;
 
@@ -436,8 +607,70 @@ void updateSlavePresence()
         }
 
         slaveWasActive[i] = active;
+
+        // An unplugged slave's cached arm state is worthless - drop it rather
+        // than let a stale "armed" answer wave a CALIBRATE through.
+        if (!active)
+        {
+            slaveStatusKnown[i] = false;
+        }
+
         logInfo(txSeq++, "slave=%u %s", (unsigned)(i + 1), active ? "connected" : "disconnected");
     }
+}
+
+// True only if all 3 slaves have reported in and all 6 axes are enabled.
+//
+// Anything less is not a platform that should start a homing sweep: a slave
+// that never answered, one that is unplugged, or a single motor that failed to
+// arm. Deliberately checks the enable bits ONLY - not STATUS_FLAG_ESTOP, which
+// SuC.ino latches on ESTOP and never clears, and not the fault bits, which
+// nothing currently populates. Gating on either would be a lockout no operator
+// could clear without a power cycle. ENABLE always clears this one.
+bool allAxesArmed()
+{
+    for (uint8_t i = 0; i < NUM_SLAVES; i++)
+    {
+        if (!slaveStatusKnown[i])
+        {
+            return false;
+        }
+
+        const uint8_t flags = slaveStatusFlags[i];
+
+        if (!(flags & STATUS_FLAG_AXIS_L_ENABLED) || !(flags & STATUS_FLAG_AXIS_R_ENABLED))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Renders all 6 axes for one log line: "1:LR 2:L- 3:??" - a letter means that
+// axis is armed, '-' means it is not, '?' means the slave has never reported.
+// Needs NUM_SLAVES * 5 bytes.
+void armStateString(char *out)
+{
+    for (uint8_t i = 0; i < NUM_SLAVES; i++)
+    {
+        char l = '?';
+        char r = '?';
+
+        if (slaveStatusKnown[i])
+        {
+            l = (slaveStatusFlags[i] & STATUS_FLAG_AXIS_L_ENABLED) ? 'L' : '-';
+            r = (slaveStatusFlags[i] & STATUS_FLAG_AXIS_R_ENABLED) ? 'R' : '-';
+        }
+
+        out[i * 5 + 0] = (char)('1' + i);
+        out[i * 5 + 1] = ':';
+        out[i * 5 + 2] = l;
+        out[i * 5 + 3] = r;
+        out[i * 5 + 4] = ' ';
+    }
+
+    out[NUM_SLAVES * 5 - 1] = '\0';
 }
 
 // No logging on failure - a congested link must never be answered with more
@@ -548,18 +781,66 @@ void handlePcPacket(const uint8_t *packet)
             logInfo(txSeq++, "rx set %s value=%.6f", paramName(param), (double)decodeF32(payload));
         }
 
+        // The ramp steps by whatever jog_step the operator has chosen, so keep
+        // a copy as it goes past. Rejecting <= 0 matters: a zero step would
+        // leave the ramp running forever without ever arriving.
+        if (param == ParamId::JOG_STEP)
+        {
+            const float step = decodeF32(payload);
+
+            if (step > 0.0f)
+            {
+                jogStepDeg = step;
+            }
+            else
+            {
+                logWarning(txSeq++, "jog_step %.3f ignored for theta ramp - must be > 0", (double)step);
+            }
+        }
+
+        // SET_THETA is the snap. Ramp it instead of relaying it - the slaves
+        // see a sequence of small SET_THETAs and need no ramp logic of their
+        // own. Returning here is the whole point; falling through would relay
+        // the original full-size step as well.
+        if (param == ParamId::THETA)
+        {
+            startThetaRamp(decodeF32(payload), "set");
+            return;
+        }
+
         relayToSlaves(msg, payload);
         return;
     }
 
     switch (msg)
     {
-    case MsgId::ENABLE:
-    case MsgId::DISABLE:
     case MsgId::PARK:
-    case MsgId::ESTOP:
+        // Same treatment as SET_THETA - park is just a theta move to a fixed
+        // angle, and it is the largest one the rig ever makes. Not relayed;
+        // the ramp broadcasts SET_THETAs instead.
+        if (!allAxesArmed())
+        {
+            char armed[NUM_SLAVES * 5];
+            armStateString(armed);
+            logError(txSeq++, "rx cmd %s refused - not all 6 axes armed [%s]", msgName(msg), armed);
+            return;
+        }
+
+        logInfo(txSeq++, "rx cmd %s", msgName(msg));
+        startThetaRamp(PARK_THETA_DEG, "park");
+        return;
+
+    case MsgId::ENABLE:
     case MsgId::JOG_UP:
     case MsgId::JOG_DOWN:
+        logInfo(txSeq++, "rx cmd %s", msgName(msg));
+        break;
+
+    case MsgId::DISABLE:
+    case MsgId::ESTOP:
+        // A ramp still feeding SET_THETAs after the axes are cut is a move
+        // that resumes the moment they come back.
+        cancelThetaRamp(msgName(msg));
         logInfo(txSeq++, "rx cmd %s", msgName(msg));
         break;
 
@@ -599,6 +880,26 @@ void handlePcPacket(const uint8_t *packet)
         return;
 
     case MsgId::CALIBRATE:
+    {
+        // Refuse for the whole rig if any one axis is not armed. Returning
+        // (not breaking) is the point: break falls through to the relay below,
+        // and a relayed CALIBRATE is what leaves two legs sweeping while the
+        // third stands still.
+        if (!allAxesArmed())
+        {
+            char armed[NUM_SLAVES * 5];
+            armStateString(armed);
+            logError(txSeq++, "rx cmd %s refused - not all 6 axes armed [%s]", msgName(msg), armed);
+            return;
+        }
+
+        // Homing drives the axes itself; a theta ramp fighting it would be
+        // two things commanding position at once. Also drop the remembered
+        // angle - calibration moves every axis and redefines its zero, so
+        // whatever was last commanded no longer describes where anything is.
+        cancelThetaRamp("calibrate");
+        thetaRampKnown = false;
+
         calSyncActive = true;
 
         for (uint8_t i = 0; i < NUM_SLAVES; i++)
@@ -609,13 +910,25 @@ void handlePcPacket(const uint8_t *packet)
 
         logInfo(txSeq++, "rx cmd %s starting sync across %u slaves", msgName(msg), (unsigned)NUM_SLAVES);
         break;
+    }
 
     case MsgId::STAGE:
+        // STAGE moves to trajectory row 0, which the master never stores - so
+        // it cannot ramp this one, and whatever angle it lands on is not the
+        // one the ramp remembers. Drop the remembered value so the next
+        // SET_THETA re-seeds from telemetry rather than ramping out of a stale
+        // number. NOTE: STAGE itself is still an unramped move on the slaves.
+        cancelThetaRamp("stage");
+        thetaRampKnown = false;
         masterPlayIdx = 0;
         logInfo(txSeq++, "rx cmd %s idx reset", msgName(msg));
         break;
 
     case MsgId::PLAY:
+        // Playback commands position every tick; a ramp on top would fight it.
+        cancelThetaRamp("play");
+        thetaRampKnown = false;
+
         if (trajectoryRows == 0)
         {
             playbackActive = false;
@@ -789,6 +1102,21 @@ void handleSlavePacket(uint8_t source, const uint8_t *packet)
 
     case MsgId::STATUS:
     {
+        // Cache the flags byte on the way past - this is the master's only
+        // view of whether each leg is actually armed (see allAxesArmed).
+        const uint8_t statusSlaveIdx = source - SOURCE_SLAVE1;
+
+        if (statusSlaveIdx < NUM_SLAVES)
+        {
+            slaveStatusFlags[statusSlaveIdx] = payload[0];
+            slaveStatusKnown[statusSlaveIdx] = true;
+
+            // bytes 1-8: thetaL/thetaR, body-frame degrees (see hexlink.h).
+            slaveThetaL[statusSlaveIdx] = decodeF32(payload + 1);
+            slaveThetaR[statusSlaveIdx] = decodeF32(payload + 5);
+            slaveThetaKnown[statusSlaveIdx] = true;
+        }
+
         // Same reason as CAL_STATUS above - prefix with source slave.
         uint8_t outPayload[STATUS_PC_PAYLOAD_LEN];
         outPayload[0] = source;
@@ -802,8 +1130,23 @@ void handleSlavePacket(uint8_t source, const uint8_t *packet)
 
     case MsgId::FEEDBACK:
     {
+        // Measured position, body-frame degrees: yPos is at payload offset 4
+        // (axis L) and 16 (axis R) - see FEEDBACK_PAYLOAD_LEN in hexlink.h.
+        // Fresher than STATUS, which only fires on a flags change.
+        {
+            const uint8_t fbSlaveIdx = source - SOURCE_SLAVE1;
+
+            if (fbSlaveIdx < NUM_SLAVES)
+            {
+                slaveThetaL[fbSlaveIdx] = decodeF32(payload + 4);
+                slaveThetaR[fbSlaveIdx] = decodeF32(payload + 16);
+                slaveThetaKnown[fbSlaveIdx] = true;
+            }
+        }
+
         // The u/y stream - source-prefixed like STATUS, forwarded silently
-        // (100Hz per enabled slave; logging it would triple its footprint).
+        // (200Hz per enabled slave at FEEDBACK_INTERVAL_MS=5; logging it would
+        // triple its footprint).
         uint8_t outPayload[FEEDBACK_PC_PAYLOAD_LEN];
         outPayload[0] = source;
         memcpy(outPayload + 1, payload, FEEDBACK_PAYLOAD_LEN);

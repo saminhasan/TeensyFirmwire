@@ -5,7 +5,17 @@
 #include "HexlinkSerialRx.h"
 #include "motorAxis.h"
 
+// Per-board identity - MUST differ on each of the 3 slaves. It selects which
+// pair of the 6 trajectory columns this board stores and drives (AXIS_L_IDX/
+// AXIS_R_IDX) and which pair CRC it validates against.
+//
+// The master does NOT use this to label a slave: its "slave 1/2/3" comes from
+// which USB port the board enumerated on. So two boards sharing a DEV_ID does
+// not show up as a duplicate anywhere - it shows up as a board quietly driving
+// another leg's trajectory. Hence the warning rather than a silent default.
+#define DEV_ID 1
 #ifndef DEV_ID
+#warning "DEV_ID not set by the build - defaulting to 3. Each slave must be flashed with its own DEV_ID (1, 2 or 3)."
 #define DEV_ID 3
 #endif
 
@@ -77,9 +87,6 @@ static bool faultLogPending = false;
 static uint32_t faultTick = 0;
 static uint32_t faultSinceUs = 0;
 
-static constexpr uint32_t SHAFT_ANGLE_RETRY_MS = 200;
-static uint32_t lastShaftAngleRetryMs = 0;
-
 static bool calibrationActive = false;
 
 // Set by the master via CAL_GATE, so it can hold this slave's calibration at
@@ -129,6 +136,7 @@ void pre();
 void tickTask();
 void calibrationTick();
 void playbackTick();
+void applyTrajectoryRow(uint32_t row);
 void applyBodyTheta(float thetaDeg);
 void reportCalStatus(MotorAxis::CalPhase phase);
 uint8_t statusFlags();
@@ -302,23 +310,11 @@ void updateIdleTasks()
     axisL.updateProxSensor();
     axisR.updateProxSensor();
 
-
-    if (!axisL.shaftAngleKnown || !axisR.shaftAngleKnown)
-    {
-        const uint32_t now = millis();
-
-        if (now - lastShaftAngleRetryMs >= SHAFT_ANGLE_RETRY_MS)
-        {
-            lastShaftAngleRetryMs = now;
-
-            if (!axisL.shaftAngleKnown)
-                axisL.getShaftAngle();
-
-            if (!axisR.shaftAngleKnown)
-                axisR.getShaftAngle();
-        }
-    }
-
+    // Shaft-angle polling used to live here on a 200ms retry that stopped as
+    // soon as the first reading arrived. MotorAxis::tick() now polls every
+    // tick for as long as an axis is disabled, which both recovers a missing
+    // boot reading faster and keeps the reading current instead of letting it
+    // go stale the moment it exists.
     updateTelemetry();
 }
 
@@ -348,16 +344,30 @@ void tickTask()
     axisR.tick(params.controller, params.kp, params.kd, params.kv, params.fc);
 }
 
-// One row per control tick, no interpolation - matches how the trajectory
-// was recorded. setPositionTarget() only updates the held target; the
-// axisL.tick()/axisR.tick() call right after this (in tickTask()) is what
-// actually sends it over CAN.
+// Advances the playhead exactly one row per control tick and loads that row.
+//
+// The slave has to run this clock itself. PLAY_IDX crosses a bulk USB link,
+// which delivers in bursts rather than on a metronome: several packets land in
+// one idle window and then none for a couple of ticks. Driving the targets
+// straight off packet arrivals therefore makes the commanded position stand
+// still and then jump - and a stepped setpoint is exactly what a position loop
+// turns into audible hammering. Controller 1 suffers worst, because every jump
+// is a fresh CMD_POSITION the driver chases at full authority; controller 2's
+// PD loop smears it into something merely rough.
+//
+// So the local 1kHz advance is what produces smooth motion, and PLAY_IDX is a
+// correction on top of it (see the deadband in the PLAY_IDX handler). Crystal
+// drift between corrections is ~1us/10ms, which is nothing - this is
+// interpolation between the master's corrections, not a second opinion about
+// where the trajectory is.
 void playbackTick()
 {
-    const TrajectorySample &row = trajectory[playheadIndex];
+    if (trajectoryRows == 0)
+    {
+        return;
+    }
 
-    axisL.setPositionTarget(axisL.bodyToMotorFrame(row.theta[0]), axisL.bodyToMotorRate(row.omega[0]));
-    axisR.setPositionTarget(axisR.bodyToMotorFrame(row.theta[1]), axisR.bodyToMotorRate(row.omega[1]));
+    applyTrajectoryRow(playheadIndex);
 
     playheadIndex++;
     if (playheadIndex >= trajectoryRows)
@@ -365,6 +375,23 @@ void playbackTick()
 
     params.playhead = (float)playheadIndex;
     params.setMask |= paramMask(ParamId::PLAYHEAD);
+}
+
+// Loads one trajectory row's position and velocity targets, no interpolation -
+// matches how the trajectory was recorded. Does not move the playhead; that is
+// playbackTick()'s job.
+//
+// setPositionTarget() only updates the held target; axisL.tick()/axisR.tick()
+// in tickTask() is what actually sends it over CAN.
+void applyTrajectoryRow(uint32_t row)
+{
+    if (trajectoryRows == 0)
+        return;
+
+    const TrajectorySample &sample = trajectory[row % trajectoryRows];
+
+    axisL.setPositionTarget(axisL.bodyToMotorFrame(sample.theta[0]), axisL.bodyToMotorRate(sample.omega[0]));
+    axisR.setPositionTarget(axisR.bodyToMotorFrame(sample.theta[1]), axisR.bodyToMotorRate(sample.omega[1]));
 }
 
 // Commands both axes to a single logical (body-frame) theta, mirrored per
@@ -543,7 +570,16 @@ void calibrationTick()
     if (axisL.calPhase == CalPhase::DONE && axisR.calPhase == CalPhase::DONE)
     {
         calibrationActive = false;
-        applyBodyTheta(0.0f);
+
+        // tickTask() has been returning early for the whole homing sweep, so
+        // the velocity filter last saw a position from before calibration
+        // started. Re-baseline it before tick() resumes, or its first estimate
+        // differentiates across the entire sweep in one step and the Kd term
+        // slams the axis - the controller-2-only snap to zero.
+        axisL.resyncVelocityEstimate();
+        axisR.resyncVelocityEstimate();
+
+        // applyBodyTheta(0.0f);
         logInfo(
             txSeq++,
             "dev=%u calibration done offsetL=%.6f offsetR=%.6f",
@@ -644,13 +680,16 @@ void handlePacket(const uint8_t *packet)
         }
         else
         {
+            // "fresh" not "known": tick() polls the shaft angle every tick
+            // while disabled, so a stale reading means the CAN link to that
+            // driver has gone quiet, not that it was never asked.
             logError(
                 txSeq++,
-                "dev=%u rx cmd %s refused axisL_shaft_known=%u axisR_shaft_known=%u",
+                "dev=%u rx cmd %s refused axisL_shaft_fresh=%u axisR_shaft_fresh=%u",
                 (unsigned)DEVICE_ID,
                 msgName(msg),
-                (unsigned)axisL.shaftAngleKnown,
-                (unsigned)axisR.shaftAngleKnown
+                (unsigned)axisL.shaftAngleFresh(),
+                (unsigned)axisR.shaftAngleFresh()
             );
         }
         break;
@@ -695,12 +734,40 @@ void handlePacket(const uint8_t *packet)
     }
 
     case MsgId::PLAY_IDX:
+    {
         // Every control tick during playback - deliberately not logged.
-        if (playbackActive && trajectoryRows > 0)
+        //
+        // A correction, not the clock. playbackTick() already advances one row
+        // per tick; this only steps in when the local playhead has genuinely
+        // drifted away from the master, never for ordinary transport jitter.
+        if (!playbackActive || trajectoryRows == 0)
+            break;
+
+        const uint32_t masterIdx = decodeU32(payload) % trajectoryRows;
+
+        // Modular distance both ways round the loop - row 1 and row N-1 are 2
+        // apart, not N-2. Written as an explicit branch because unsigned
+        // wraparound only agrees with "% trajectoryRows" when trajectoryRows
+        // happens to divide 2^32, which it does not.
+        const uint32_t ahead = playheadIndex >= masterIdx
+            ? playheadIndex - masterIdx
+            : trajectoryRows - (masterIdx - playheadIndex);
+        const uint32_t behind = trajectoryRows - ahead;
+        const uint32_t distance = ahead < behind ? ahead : behind;
+
+        // Inside the deadband, a difference is USB burstiness rather than
+        // drift, and snapping to it would drag the playhead backwards on
+        // nearly every packet - the forward-12/back-2 oscillation the
+        // 2026-07-28 logs caught, 1243 times in one 50s run. Outside it, the
+        // slave has genuinely lost the plot (missed the start, resumed from a
+        // stale index) and should be pulled into line.
+        if (distance > PLAY_IDX_DEADBAND_ROWS)
         {
-            playheadIndex = decodeU32(payload) % trajectoryRows;
+            playheadIndex = masterIdx;
         }
+
         break;
+    }
 
     case MsgId::PLAY:
         if (trajectoryRows == 0)

@@ -70,15 +70,36 @@ public:
     volatile bool feedbackKnown = false;
 
 
-    // Shaft angle retrieved using indicator 0x13
+    // Shaft angle retrieved using indicator 0x13.
+    //
+    // shaftAngleKnown latches on the first reply and stays set - it answers
+    // "has this axis ever reported an angle", not "is a request outstanding".
+    // It used to be cleared on every getShaftAngle(), which was fine when the
+    // only caller was a 200ms retry, but tick() now polls it every tick while
+    // disabled: a flag that spends most of its life false between request and
+    // reply would make enable() fail at random. Staleness is lastShaftAngleMs'
+    // job instead.
     volatile float shaftAngleRad = 0;
     volatile bool shaftAngleKnown = false;
+    volatile uint32_t lastShaftAngleMs = 0;
+
+    // How old a shaft-angle reading may be and still be armed against. Polling
+    // runs at 1kHz, so this only ever trips when the CAN link to the driver has
+    // actually stopped answering - which is exactly when arming against the
+    // last known angle would be dangerous.
+    static constexpr uint32_t SHAFT_ANGLE_MAX_AGE_MS = 50;
+
+    bool shaftAngleFresh() const
+    {
+        return shaftAngleKnown && (millis() - lastShaftAngleMs) <= SHAFT_ANGLE_MAX_AGE_MS;
+    }
 
     // Commanded position, already dir-corrected (motor frame, not joint frame).
     // Latched to the measured shaft angle the moment it's first known, so an
     // axis always starts by holding exactly where it physically is - bumpless.
-    // setPositionTarget() (from a user theta update) merely overwrites it from
-    // then on; tick() is what actually pushes it out over CAN each cycle.
+    // setPositionTarget() (from a user theta update or a trajectory row) merely
+    // overwrites it from then on; tick() is what actually pushes it out over
+    // CAN each cycle.
     volatile float positionTargetInMotorFrame = 0;
     volatile bool positionTargetKnown = false;
 
@@ -158,17 +179,29 @@ public:
         if (estopLatched)
             return false;
 
-        if (!shaftAngleKnown)
+        // Fresh, not merely ever-seen. tick() polls the angle every tick while
+        // disabled, so this only fails when the driver has actually stopped
+        // answering - and arming against an angle from a dead link is the one
+        // case worth refusing outright.
+        if (!shaftAngleFresh())
             return false;
+
+        // Arm holding exactly where the axis physically is, not where it was
+        // last told to go. Those differ by however far it drifted or was moved
+        // by hand while disabled, and that difference would otherwise be handed
+        // to the driver as instantaneous error the moment power came back.
+        positionTargetInMotorFrame = shaftAngleRad;
+        positionTargetKnown = true;
+
+        // No leftover feedforward from whatever trajectory row was last loaded.
+        velocityTargetInMotorFrame = 0.0f;
 
         enabled = false;
         enabledKnown = false;
 
-        // Real position feedback goes stale while disabled (canControl()
-        // blocks the sends that would refresh it) - force the velocity
-        // filter to re-sync to whatever positionRad actually is the next
-        // time parseControlFeedback() lands, instead of computing a
-        // derivative against however long ago it was last fed.
+        // Force the velocity filter to re-sync to whatever positionRad
+        // actually is the next time parseControlFeedback() lands, instead of
+        // computing a derivative against however long ago it was last fed.
         velocityFilterSeeded = false;
 
         sendCommand(CMD_ENABLE);
@@ -273,6 +306,10 @@ public:
     // against commanding a runaway velocity.
     static constexpr float MAX_VELOCITY_RADS = 12.0f;
 
+    // One control tick. Everything here assumes tick() runs at 1kHz, same as
+    // the rest of the firmware.
+    static constexpr float CONTROL_DT_S = 0.001f;
+
     void setVelocity(float radPerSec, uint32_t durationMs = 0)
     {
         radPerSec = constrain(radPerSec, -MAX_VELOCITY_RADS, MAX_VELOCITY_RADS);
@@ -307,11 +344,33 @@ public:
     {
         const float yk = positionRad;
         const float wf = 2.0f * PI_F * cutoffHz;
-        const float dt = 0.001f;
+        const float dt = CONTROL_DT_S;
 
         velocityEstRadS = ((yk - filterPrevPositionRad) * wf + filterPrevVelocityEstRadS) / (1.0f + wf * dt);
         filterPrevPositionRad = yk;
         filterPrevVelocityEstRadS = velocityEstRadS;
+    }
+
+
+    // Re-baselines the velocity filter to the current position with zero rate.
+    //
+    // Call this whenever the control loop has NOT been running for a while but
+    // the axis has been moving anyway - calibration is the case that exists:
+    // tickTask() returns early while homing, so updateVelocityEstimate() stops
+    // being called while positionRad sweeps the whole search range. Without a
+    // re-baseline, the first tick afterwards differentiates across that entire
+    // gap in one step. At Fc=100 a 1 rad sweep comes out as
+    //   (1.0 * 2*pi*100) / (1 + 2*pi*100*0.001) = ~386 rad/s
+    // of phantom velocity, and the Kd term turns that straight into a
+    // full-authority velocity command - i.e. the snap-to-zero that shows up in
+    // controller 2 after calibration and never in controller 1, which does not
+    // use this filter at all.
+    void resyncVelocityEstimate()
+    {
+        filterPrevPositionRad = positionRad;
+        filterPrevVelocityEstRadS = 0.0f;
+        velocityEstRadS = 0.0f;
+        velocityFilterSeeded = true;
     }
 
 
@@ -322,6 +381,25 @@ public:
     // default).
     void tick(uint8_t controllerMode, float kp, float kd, float kv, float cutoffHz)
     {
+        // Not controlling? Then spend the tick asking where the shaft is.
+        //
+        // A disabled driver returns no control feedback, so without this the
+        // axis' idea of its own position freezes the instant it shuts down -
+        // and anything that moves it meanwhile (drift, someone repositioning it
+        // by hand) is invisible until it is armed again, at which point it
+        // snaps to the stale target. Polling continuously means enable() always
+        // has a current angle to latch onto.
+        //
+        // Costs nothing: the controlling path below also sends exactly one CAN
+        // frame per tick, so the bus sees identical load either way. This
+        // replaces the old 200ms SHAFT_ANGLE_RETRY_MS poll in SuC.ino, which
+        // only ran until the first reading arrived and then stopped.
+        if (!canControl())
+        {
+            getShaftAngle();
+            return;
+        }
+
         if (!positionTargetKnown)
             return;
 
@@ -332,9 +410,8 @@ public:
         {
             updateVelocityEstimate(cutoffHz);
             const float velRef = velocityTargetInMotorFrame;
-            const float vcmd = kv * velRef
-                              + kp * (positionTargetInMotorFrame - positionRad)
-                              + kd * (velRef - velocityEstRadS);
+            const float vcmd = kv * velRef + kp * (positionTargetInMotorFrame - positionRad)
+                            - kd * velocityEstRadS;//   + kd * (velRef - velocityEstRadS);
             setVelocity(vcmd);
             break;
         }
@@ -369,9 +446,10 @@ public:
     // Retrieve output-shaft angle
     // ------------------------------------------------------------------------
 
+    // Fire-and-forget request; the reply lands in parse(). Does NOT clear
+    // shaftAngleKnown - see the declaration for why.
     void getShaftAngle()
     {
-        shaftAngleKnown = false;
         CAN_message_t msg{};
         msg.id = MOTOR_CAN_ID;
         msg.len = CAN_FRAME_LEN;
@@ -697,6 +775,17 @@ public:
                 {
                     shaftAngleRad = readFloat(msg.buf + 4);
                     shaftAngleKnown = true;
+                    lastShaftAngleMs = millis();
+
+                    // Indicator 0x13 is "Mechanical Angle of Output Shaft",
+                    // the same quantity the control frames report - so while
+                    // disabled (the only time tick() polls it) this is the one
+                    // live source of position there is, and STATUS tells the
+                    // truth about a parked axis instead of repeating whatever
+                    // it last read before shutting down. No contention: tick()
+                    // polls only while NOT controlling, so this and
+                    // parseControlFeedback() never both run.
+                    positionRad = shaftAngleRad;
 
                     if (!positionTargetKnown)
                     {
